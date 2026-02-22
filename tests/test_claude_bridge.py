@@ -136,6 +136,49 @@ class TestParseTextDelta:
         assert msg.msg_type == ClaudeMessageType.TEXT_DELTA
         assert msg.text == ""
 
+    def test_content_block_delta_wrapping_text_delta(self):
+        """C3: Handle content_block_delta wrapper around text_delta."""
+        raw = json.dumps(
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": "Hello "},
+                },
+            }
+        )
+        msg = parse_claude_message(raw)
+        assert msg.msg_type == ClaudeMessageType.TEXT_DELTA
+        assert msg.text == "Hello "
+
+    def test_content_block_delta_empty_text(self):
+        raw = json.dumps(
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": ""},
+                },
+            }
+        )
+        msg = parse_claude_message(raw)
+        assert msg.msg_type == ClaudeMessageType.TEXT_DELTA
+        assert msg.text == ""
+
+    def test_content_block_delta_non_text_is_unknown(self):
+        """content_block_delta with non-text delta type should be UNKNOWN."""
+        raw = json.dumps(
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "input_json_delta", "partial_json": "{}"},
+                },
+            }
+        )
+        msg = parse_claude_message(raw)
+        assert msg.msg_type == ClaudeMessageType.UNKNOWN
+
 
 class TestParsePermissionRequest:
     def test_permission_request(self):

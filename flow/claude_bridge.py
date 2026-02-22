@@ -93,14 +93,28 @@ def parse_claude_message(raw_line: str) -> ClaudeMessage:
     # ── stream_event with text_delta ──
     if msg_type == "stream_event":
         event = data.get("event", {})
-        if event.get("type") == "text_delta":
+        event_type = event.get("type", "")
+
+        # Direct text_delta event
+        if event_type == "text_delta":
             delta_text = event.get("delta", {}).get("text", "")
             return ClaudeMessage(
                 msg_type=ClaudeMessageType.TEXT_DELTA,
                 raw=raw_line,
                 text=delta_text,
             )
-        # Non-text-delta stream events are unknown to us
+
+        # content_block_delta wrapping a text_delta
+        if event_type == "content_block_delta":
+            delta = event.get("delta", {})
+            if delta.get("type") == "text_delta":
+                return ClaudeMessage(
+                    msg_type=ClaudeMessageType.TEXT_DELTA,
+                    raw=raw_line,
+                    text=delta.get("text", ""),
+                )
+
+        # Non-text stream events are unknown to us
         return ClaudeMessage(msg_type=ClaudeMessageType.UNKNOWN, raw=raw_line)
 
     # ── permission_request ──
