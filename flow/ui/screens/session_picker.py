@@ -1,0 +1,152 @@
+"""SessionPicker — modal for selecting a Claude Code session."""
+
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+
+from textual.app import ComposeResult
+from textual.containers import Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Button, Label
+
+
+def find_sessions() -> list[dict]:
+    """Find recent Claude Code sessions for the current directory."""
+    cwd = os.getcwd().replace("/", "-")
+    sessions_dir = Path.home() / ".claude" / "projects" / cwd
+    if not sessions_dir.exists():
+        return []
+
+    sessions = []
+    for f in sorted(
+        sessions_dir.glob("*.jsonl"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    ):
+        session_id = f.stem
+        mtime = datetime.fromtimestamp(f.stat().st_mtime)
+        age_mins = int((datetime.now() - mtime).total_seconds() / 60)
+
+        summary = ""
+        try:
+            with open(f) as fh:
+                for line in fh:
+                    try:
+                        entry = json.loads(line)
+                        if entry.get("type") == "human":
+                            msg = entry.get("message", {})
+                            if isinstance(msg, dict):
+                                content = msg.get("content", "")
+                                if isinstance(content, list):
+                                    for block in content:
+                                        if isinstance(block, dict) and block.get("type") == "text":
+                                            summary = block.get("text", "")[:60]
+                                            break
+                                elif isinstance(content, str):
+                                    summary = content[:60]
+                            if summary:
+                                break
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            pass
+
+        sessions.append({
+            "id": session_id,
+            "summary": summary or "(no summary)",
+            "age_mins": age_mins,
+        })
+
+    return sessions[:10]
+
+
+class SessionPicker(ModalScreen[tuple]):
+    """Modal screen for selecting a Claude Code session."""
+
+    DEFAULT_CSS = """
+    SessionPicker {
+        align: center middle;
+    }
+
+    #session-dialog {
+        width: 70;
+        height: auto;
+        max-height: 28;
+        border: thick $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+
+    #session-title {
+        text-style: bold;
+        width: 100%;
+        content-align: center middle;
+        margin-bottom: 1;
+    }
+
+    .session-btn {
+        width: 100%;
+        margin-bottom: 1;
+    }
+
+    #new-session-btn {
+        width: 100%;
+        margin-bottom: 1;
+    }
+
+    #continue-btn {
+        width: 100%;
+        margin-bottom: 1;
+    }
+    """
+
+    BINDINGS = [
+        ("escape", "cancel", "Cancel"),
+    ]
+
+    def __init__(self, sessions: list[dict] | None = None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.sessions = sessions if sessions is not None else find_sessions()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="session-dialog"):
+            yield Label("Select a Session", id="session-title")
+            yield Button(
+                "New Session",
+                variant="success",
+                id="new-session-btn",
+            )
+            if self.sessions:
+                yield Button(
+                    "Continue Most Recent",
+                    variant="primary",
+                    id="continue-btn",
+                )
+                for i, session in enumerate(self.sessions):
+                    age = session.get("age_mins", 0)
+                    if age < 60:
+                        age_str = f"{age}m ago"
+                    else:
+                        age_str = f"{age // 60}h ago"
+                    session_id = session.get("id", "")
+                    summary = session.get("summary", "(no summary)")
+                    yield Button(
+                        f"{session_id[:8]}.. - {summary} ({age_str})",
+                        id=f"session-{i}",
+                        classes="session-btn",
+                    )
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        btn_id = event.button.id or ""
+        if btn_id == "new-session-btn":
+            self.dismiss((None, False))
+        elif btn_id == "continue-btn":
+            self.dismiss((None, True))
+        elif btn_id.startswith("session-"):
+            idx = int(btn_id.split("-")[1])
+            if 0 <= idx < len(self.sessions):
+                self.dismiss((self.sessions[idx]["id"], False))
+
+    def action_cancel(self) -> None:
+        self.dismiss((None, False))
