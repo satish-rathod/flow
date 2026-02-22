@@ -16,9 +16,10 @@ class TestFlowState:
         assert FlowState.PERMISSION is not None
         assert FlowState.QUESTION is not None
         assert FlowState.SPEAKING is not None
+        assert FlowState.TYPING is not None
 
     def test_state_count(self):
-        assert len(FlowState) == 7
+        assert len(FlowState) == 8
 
 
 class TestStateMachineInit:
@@ -335,3 +336,35 @@ class TestOnTransitionCallback:
         sm = StateMachine()
         sm.on_speech_start()  # should not raise even without callback
         assert sm.state == FlowState.LISTENING
+
+
+class TestTypingState:
+    """TYPING state transitions for keyboard input."""
+
+    def test_idle_to_typing(self):
+        sm = StateMachine()
+        sm.on_keyboard_focus()
+        assert sm.state == FlowState.TYPING
+
+    def test_typing_to_sending(self):
+        sm = StateMachine()
+        sm.on_keyboard_focus()
+        sm.on_keyboard_submit()
+        assert sm.state == FlowState.SENDING
+
+    def test_typing_not_in_mic_active(self):
+        sm = StateMachine()
+        sm.on_keyboard_focus()
+        assert not sm.is_mic_active
+
+    def test_typing_invalid_speech_start(self):
+        sm = StateMachine()
+        sm.on_keyboard_focus()
+        with pytest.raises(ValueError):
+            sm.on_speech_start()
+
+    def test_typing_invalid_speech_end(self):
+        sm = StateMachine()
+        sm.on_keyboard_focus()
+        with pytest.raises(ValueError):
+            sm.on_speech_end()

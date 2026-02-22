@@ -14,6 +14,7 @@ class FlowState(Enum):
     PERMISSION = "permission"
     QUESTION = "question"
     SPEAKING = "speaking"
+    TYPING = "typing"
 
 
 # States where the microphone should be active.
@@ -35,6 +36,8 @@ _TRANSITIONS: dict[tuple[FlowState, str], FlowState] = {
     (FlowState.PERMISSION, "user_answered"): FlowState.PROCESSING,
     (FlowState.QUESTION, "user_answered"): FlowState.PROCESSING,
     (FlowState.SPEAKING, "speaking_done"): FlowState.IDLE,
+    (FlowState.IDLE, "keyboard_focus"): FlowState.TYPING,
+    (FlowState.TYPING, "keyboard_submit"): FlowState.SENDING,
 }
 
 
@@ -92,6 +95,14 @@ class StateMachine:
     def on_user_answered(self) -> None:
         """User answered a permission request or question."""
         self._transition("user_answered")
+
+    def on_keyboard_focus(self) -> None:
+        """User focused the keyboard input."""
+        self._transition("keyboard_focus")
+
+    def on_keyboard_submit(self) -> None:
+        """User submitted keyboard input."""
+        self._transition("keyboard_submit")
 
     def on_speaking_done(self) -> None:
         """Finished speaking the response."""
