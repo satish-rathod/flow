@@ -264,6 +264,46 @@ class TestParseQuestion:
         assert msg.question_text is None
         assert msg.options is None
 
+    def test_elicitation_dialog_question_key(self):
+        """I1: Handle 'question' key as alternative to 'text'."""
+        raw = json.dumps(
+            {
+                "type": "elicitation_dialog",
+                "question_id": "q_400",
+                "questions": [
+                    {
+                        "question": "Which database?",
+                        "options": [
+                            {"label": "PostgreSQL"},
+                            {"label": "SQLite"},
+                        ],
+                    }
+                ],
+            }
+        )
+        msg = parse_claude_message(raw)
+        assert msg.msg_type == ClaudeMessageType.QUESTION
+        assert msg.question_text == "Which database?"
+        assert msg.options == [{"label": "PostgreSQL"}, {"label": "SQLite"}]
+
+    def test_elicitation_dialog_prefers_question_over_text(self):
+        """When both 'question' and 'text' exist, prefer 'question'."""
+        raw = json.dumps(
+            {
+                "type": "elicitation_dialog",
+                "question_id": "q_500",
+                "questions": [
+                    {
+                        "question": "From question key",
+                        "text": "From text key",
+                        "options": ["A"],
+                    }
+                ],
+            }
+        )
+        msg = parse_claude_message(raw)
+        assert msg.question_text == "From question key"
+
 
 class TestParseAssistantMessage:
     def test_single_text_block(self):

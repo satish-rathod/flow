@@ -134,7 +134,7 @@ def parse_claude_message(raw_line: str) -> ClaudeMessage:
         options = None
         if questions:
             first = questions[0]
-            question_text = first.get("text")
+            question_text = first.get("question") or first.get("text")
             options = first.get("options")
         return ClaudeMessage(
             msg_type=ClaudeMessageType.QUESTION,
