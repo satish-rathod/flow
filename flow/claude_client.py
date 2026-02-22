@@ -20,7 +20,10 @@ from claude_agent_sdk import (
     TextBlock,
     ToolUseBlock,
 )
-from claude_agent_sdk.types import StreamEvent
+from claude_agent_sdk.types import (
+    CanUseTool,
+    StreamEvent,
+)
 
 
 # ── Flow message types ────────────────────────────────────────────
@@ -85,12 +88,14 @@ class FlowClaudeClient:
         model: Optional[str] = None,
         permission_mode: Optional[str] = None,
         cwd: Optional[str] = None,
+        can_use_tool: Optional[CanUseTool] = None,
     ) -> None:
         self._resume_session = resume_session
         self._continue_session = continue_session
         self._model = model
         self._permission_mode = permission_mode
         self._cwd = cwd
+        self._can_use_tool = can_use_tool
         self._sdk_client: Optional[ClaudeSDKClient] = None
         self._session_id: Optional[str] = None
 
@@ -112,6 +117,7 @@ class FlowClaudeClient:
             permission_mode=self._permission_mode,  # type: ignore[arg-type]
             cwd=self._cwd,
             include_partial_messages=True,
+            can_use_tool=self._can_use_tool,
         )
         self._sdk_client = ClaudeSDKClient(options)
         await self._sdk_client.connect(prompt=initial_prompt)
