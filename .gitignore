@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+dist/
+*.egg-info/
+.firecrawl/
+firebase-debug.log
+.python-version
