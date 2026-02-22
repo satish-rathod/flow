@@ -2,7 +2,12 @@
 
 import argparse
 import asyncio
+import json
 import logging
+import os
+import subprocess
+from datetime import datetime
+from pathlib import Path
 
 from flow.audio import MicCapture, Speaker
 from flow.claude_bridge import (
@@ -30,7 +35,12 @@ class Flow:
     text-to-speech, and a state machine that governs valid transitions.
     """
 
-    def __init__(self, config: Config) -> None:
+    def __init__(
+        self,
+        config: Config,
+        resume_session: str | None = None,
+        continue_session: bool = False,
+    ) -> None:
         self._config = config
 
         # State machine
@@ -45,7 +55,10 @@ class Flow:
         self._tts = TTSStream(config, self._speaker)
 
         # Claude Code bridge
-        self._bridge = ClaudeBridge()
+        self._bridge = ClaudeBridge(
+            resume_session=resume_session,
+            continue_session=continue_session,
+        )
 
         # Accumulated transcript from current utterance
         self._transcript_buffer: str = ""
@@ -326,6 +339,84 @@ class Flow:
         await self._bridge.stop()
 
 
+def _find_sessions() -> list[dict]:
+    """Find recent Claude Code sessions for the current directory."""
+    cwd = os.getcwd().replace("/", "-")
+    # Claude stores sessions under ~/.claude/projects/<encoded-path>/
+    sessions_dir = Path.home() / ".claude" / "projects" / cwd
+    if not sessions_dir.exists():
+        return []
+
+    sessions = []
+    for f in sorted(sessions_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+        session_id = f.stem
+        mtime = datetime.fromtimestamp(f.stat().st_mtime)
+        age_mins = int((datetime.now() - mtime).total_seconds() / 60)
+
+        # Read first user message as summary
+        summary = ""
+        try:
+            with open(f) as fh:
+                for line in fh:
+                    try:
+                        entry = json.loads(line)
+                        if entry.get("type") == "human":
+                            msg = entry.get("message", {})
+                            if isinstance(msg, dict):
+                                content = msg.get("content", "")
+                                if isinstance(content, list):
+                                    for block in content:
+                                        if isinstance(block, dict) and block.get("type") == "text":
+                                            summary = block.get("text", "")[:60]
+                                            break
+                                elif isinstance(content, str):
+                                    summary = content[:60]
+                            if summary:
+                                break
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            pass
+
+        sessions.append({
+            "id": session_id,
+            "summary": summary or "(no summary)",
+            "age_mins": age_mins,
+            "mtime": mtime,
+        })
+
+    return sessions[:10]  # Last 10 sessions
+
+
+def _select_session() -> tuple[str | None, bool]:
+    """Interactive session picker. Returns (session_id, continue_flag)."""
+    sessions = _find_sessions()
+
+    print("\nClaude Code Sessions:")
+    print(f"  1. [New session]")
+    if sessions:
+        print(f"  2. [Continue most recent]")
+        for i, s in enumerate(sessions, 3):
+            age = f"{s['age_mins']}m ago" if s['age_mins'] < 60 else f"{s['age_mins'] // 60}h ago"
+            print(f"  {i}. {s['id'][:8]}.. — {s['summary']} ({age})")
+
+    choice = input("\nSelect session: ").strip()
+
+    if not choice or choice == "1":
+        return None, False
+    if choice == "2" and sessions:
+        return None, True  # --continue
+    try:
+        idx = int(choice) - 3
+        if 0 <= idx < len(sessions):
+            return sessions[idx]["id"], False
+    except ValueError:
+        pass
+
+    print("Invalid choice, starting new session.")
+    return None, False
+
+
 def cli() -> None:
     """Command-line entry point for Flow."""
     parser = argparse.ArgumentParser(
@@ -343,6 +434,24 @@ def cli() -> None:
         default=None,
         help="TTS speaker voice name (e.g. shubh, meera)",
     )
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        metavar="SESSION_ID",
+        help="Resume a specific Claude Code session by ID",
+    )
+    parser.add_argument(
+        "--continue",
+        dest="continue_session",
+        action="store_true",
+        help="Continue the most recent Claude Code session",
+    )
+    parser.add_argument(
+        "--new",
+        action="store_true",
+        help="Start a new session without prompting",
+    )
     args = parser.parse_args()
 
     config = Config.from_env()
@@ -352,5 +461,24 @@ def cli() -> None:
     if args.speaker:
         config.tts_speaker = args.speaker
 
-    flow = Flow(config)
+    # Determine session mode
+    resume_session = args.resume
+    continue_session = args.continue_session
+
+    if not resume_session and not continue_session and not args.new:
+        # Interactive session picker
+        resume_session, continue_session = _select_session()
+
+    if resume_session:
+        print(f"Resuming session: {resume_session[:8]}...")
+    elif continue_session:
+        print("Continuing most recent session...")
+    else:
+        print("Starting new Claude Code session...")
+
+    flow = Flow(
+        config,
+        resume_session=resume_session,
+        continue_session=continue_session,
+    )
     asyncio.run(flow.run())

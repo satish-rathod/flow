@@ -185,8 +185,14 @@ class ClaudeBridge:
         await bridge.stop()
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        resume_session: Optional[str] = None,
+        continue_session: bool = False,
+    ) -> None:
         self._process: Optional[asyncio.subprocess.Process] = None
+        self._resume_session = resume_session
+        self._continue_session = continue_session
 
     async def start(self) -> None:
         """Launch Claude Code as an async subprocess.
@@ -199,7 +205,7 @@ class ClaudeBridge:
         # Remove CLAUDECODE env var to avoid nested session detection
         env.pop("CLAUDECODE", None)
 
-        self._process = await asyncio.create_subprocess_exec(
+        cmd = [
             "claude",
             "-p",
             "--input-format",
@@ -207,6 +213,15 @@ class ClaudeBridge:
             "--output-format",
             "stream-json",
             "--include-partial-messages",
+        ]
+
+        if self._resume_session:
+            cmd.extend(["--resume", self._resume_session])
+        elif self._continue_session:
+            cmd.append("--continue")
+
+        self._process = await asyncio.create_subprocess_exec(
+            *cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
