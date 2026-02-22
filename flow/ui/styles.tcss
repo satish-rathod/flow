@@ -1,0 +1,27 @@
+/* flow/ui/styles.tcss */
+
+Screen {
+    background: $surface;
+}
+
+#response-panel {
+    height: 1fr;
+    border: solid $primary;
+    padding: 1 2;
+    scrollbar-size: 1 1;
+}
+
+#transcript-bar {
+    height: 3;
+    padding: 1 2;
+    background: $boost;
+    color: $text;
+    text-style: italic;
+}
+
+#status-bar {
+    height: 1;
+    padding: 0 2;
+    background: $primary-background;
+    color: $text-muted;
+}
