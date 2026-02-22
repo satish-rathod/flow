@@ -275,13 +275,9 @@ class Flow:
             await asyncio.sleep(self._config.feedback_delay_ms / 1000.0)
             self._mic.resume()
 
-        # Transition back to IDLE if we were in SPEAKING
-        try:
+        # Transition back to IDLE only if we were in SPEAKING state
+        if self._sm.state == FlowState.SPEAKING:
             self._sm.on_speaking_done()
-        except ValueError:
-            logger.debug(
-                "Ignoring speaking_done in state %s", self._sm.state.name
-            )
 
     # -- Shutdown -------------------------------------------------------------
 
