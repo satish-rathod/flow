@@ -15,8 +15,7 @@ from typing import Callable
 class SarvamSTTProvider:
     """Speech-to-text provider backed by Sarvam AI streaming API.
 
-    Wraps the streaming logic from ``flow.stt.STTStream``, reading
-    microphone audio via *MicCapture* and dispatching parsed
+    Reads microphone audio via *MicCapture* and dispatches parsed
     ``STTEvent`` objects to a caller-supplied callback.
     """
 
@@ -81,9 +80,8 @@ class SarvamSTTProvider:
 class SarvamTTSProvider:
     """Text-to-speech provider backed by Sarvam AI streaming API.
 
-    Wraps the streaming logic from ``flow.tts.TTSStream``, converting
-    text to speech via Sarvam's WebSocket TTS and playing the resulting
-    audio through the *Speaker*.
+    Converts text to speech via Sarvam's WebSocket TTS and plays the
+    resulting audio through the *Speaker*.
     """
 
     def __init__(self, config: Config, speaker: Speaker) -> None:
