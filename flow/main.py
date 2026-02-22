@@ -58,6 +58,9 @@ class Flow:
         self._pending_question_id: str | None = None
         self._pending_options: list[dict] | None = None
 
+        # Queue for decoupling sync STT callbacks from async handling
+        self._stt_queue: asyncio.Queue[str] = asyncio.Queue()
+
     # -- State machine callback -----------------------------------------------
 
     def _on_transition(self, old: FlowState, new: FlowState) -> None:
@@ -76,12 +79,13 @@ class Flow:
 
         print("Flow: Listening. Speak to begin.")
 
-        # Launch STT loop and Claude reader as concurrent tasks
+        # Launch STT loop, STT queue processor, and Claude reader as concurrent tasks
         stt_task = asyncio.create_task(self._run_stt())
+        stt_queue_task = asyncio.create_task(self._process_stt_queue())
         claude_task = asyncio.create_task(self._process_claude_output())
 
         try:
-            await asyncio.gather(stt_task, claude_task)
+            await asyncio.gather(stt_task, stt_queue_task, claude_task)
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
@@ -121,10 +125,16 @@ class Flow:
 
             if text:
                 print(f"You: {text}")
-                # Schedule transcript handling on the event loop
-                asyncio.get_event_loop().create_task(
-                    self._handle_transcript(text)
-                )
+                self._stt_queue.put_nowait(text)
+
+    async def _process_stt_queue(self) -> None:
+        """Process transcripts from the STT event queue."""
+        while True:
+            text = await self._stt_queue.get()
+            try:
+                await self._handle_transcript(text)
+            except Exception:
+                logger.exception("Error handling transcript: %s", text)
 
     # -- Transcript routing ---------------------------------------------------
 
