@@ -61,6 +61,9 @@ class Flow:
         # Queue for decoupling sync STT callbacks from async handling
         self._stt_queue: asyncio.Queue[str] = asyncio.Queue()
 
+        # Lock to serialize state-mutating operations
+        self._state_lock = asyncio.Lock()
+
     # -- State machine callback -----------------------------------------------
 
     def _on_transition(self, old: FlowState, new: FlowState) -> None:
@@ -140,126 +143,143 @@ class Flow:
 
     async def _handle_transcript(self, text: str) -> None:
         """Route a transcript to the appropriate handler based on state."""
-        state = self._sm.state
+        async with self._state_lock:
+            state = self._sm.state
 
-        if state == FlowState.SENDING:
-            # Normal user message to Claude
-            await self._bridge.send(build_user_message(text))
-            try:
-                self._sm.on_sent_to_claude()
-            except ValueError:
+            if state == FlowState.SENDING:
+                # Normal user message to Claude
+                await self._bridge.send(build_user_message(text))
+                try:
+                    self._sm.on_sent_to_claude()
+                except ValueError:
+                    logger.debug(
+                        "Ignoring sent_to_claude in state %s",
+                        self._sm.state.name,
+                    )
+
+            elif state == FlowState.PERMISSION:
+                # User answering a permission request
+                approved = parse_yes_no(text)
+                if approved is None:
+                    await self._speak("Sorry, I didn't catch that. Yes or no?")
+                    return
+                tool_use_id = self._pending_tool_use_id or ""
+                await self._bridge.send(
+                    build_tool_approval(tool_use_id, approved)
+                )
+                try:
+                    self._sm.on_user_answered()
+                except ValueError:
+                    logger.debug(
+                        "Ignoring user_answered in state %s",
+                        self._sm.state.name,
+                    )
+
+            elif state == FlowState.QUESTION:
+                # User answering a question / selecting an option
+                options = self._pending_options or []
+                choice = parse_option_choice(text, options)
+                if choice is None:
+                    await self._speak(
+                        "Sorry, I didn't understand your selection. "
+                        "Please try again."
+                    )
+                    return
+                question_id = self._pending_question_id or ""
+                await self._bridge.send(
+                    build_option_selection(question_id, [choice])
+                )
+                try:
+                    self._sm.on_user_answered()
+                except ValueError:
+                    logger.debug(
+                        "Ignoring user_answered in state %s",
+                        self._sm.state.name,
+                    )
+
+            else:
                 logger.debug(
-                    "Ignoring sent_to_claude in state %s", self._sm.state.name
+                    "Transcript received in unexpected state %s, ignoring",
+                    state.name,
                 )
-
-        elif state == FlowState.PERMISSION:
-            # User answering a permission request
-            approved = parse_yes_no(text)
-            if approved is None:
-                await self._speak("Sorry, I didn't catch that. Yes or no?")
-                return
-            tool_use_id = self._pending_tool_use_id or ""
-            await self._bridge.send(build_tool_approval(tool_use_id, approved))
-            try:
-                self._sm.on_user_answered()
-            except ValueError:
-                logger.debug(
-                    "Ignoring user_answered in state %s", self._sm.state.name
-                )
-
-        elif state == FlowState.QUESTION:
-            # User answering a question / selecting an option
-            options = self._pending_options or []
-            choice = parse_option_choice(text, options)
-            if choice is None:
-                await self._speak(
-                    "Sorry, I didn't understand your selection. Please try again."
-                )
-                return
-            question_id = self._pending_question_id or ""
-            await self._bridge.send(
-                build_option_selection(question_id, [choice])
-            )
-            try:
-                self._sm.on_user_answered()
-            except ValueError:
-                logger.debug(
-                    "Ignoring user_answered in state %s", self._sm.state.name
-                )
-
-        else:
-            logger.debug(
-                "Transcript received in unexpected state %s, ignoring",
-                state.name,
-            )
 
     # -- Claude output reader -------------------------------------------------
 
     async def _process_claude_output(self) -> None:
         """Read messages from Claude Code and handle each type."""
         async for msg in self._bridge.read_messages():
-            if msg.msg_type == ClaudeMessageType.TEXT_DELTA:
-                self._response_buffer += msg.text or ""
+            async with self._state_lock:
+                if msg.msg_type == ClaudeMessageType.TEXT_DELTA:
+                    self._response_buffer += msg.text or ""
 
-            elif msg.msg_type == ClaudeMessageType.PERMISSION_REQUEST:
-                try:
-                    self._sm.on_permission_request()
-                except ValueError:
-                    logger.debug(
-                        "Ignoring permission_request in state %s",
-                        self._sm.state.name,
+                elif msg.msg_type == ClaudeMessageType.PERMISSION_REQUEST:
+                    try:
+                        self._sm.on_permission_request()
+                    except ValueError:
+                        logger.debug(
+                            "Ignoring permission_request in state %s",
+                            self._sm.state.name,
+                        )
+                        continue
+
+                    self._pending_tool_use_id = msg.tool_use_id
+                    tool_name = msg.tool_name or "a tool"
+                    prompt = (
+                        f"Claude wants to use {tool_name}. Allow? Yes or no."
                     )
-                    continue
+                    await self._speak(prompt)
 
-                self._pending_tool_use_id = msg.tool_use_id
-                tool_name = msg.tool_name or "a tool"
-                prompt = f"Claude wants to use {tool_name}. Allow? Yes or no."
-                await self._speak(prompt)
+                elif msg.msg_type == ClaudeMessageType.QUESTION:
+                    try:
+                        self._sm.on_question()
+                    except ValueError:
+                        logger.debug(
+                            "Ignoring question in state %s",
+                            self._sm.state.name,
+                        )
+                        continue
 
-            elif msg.msg_type == ClaudeMessageType.QUESTION:
-                try:
-                    self._sm.on_question()
-                except ValueError:
-                    logger.debug(
-                        "Ignoring question in state %s", self._sm.state.name
+                    self._pending_question_id = msg.question_id
+                    # Build options list for voice_intent parsing
+                    options_raw = msg.options or []
+                    self._pending_options = [
+                        {"label": opt} if isinstance(opt, str) else opt
+                        for opt in options_raw
+                    ]
+
+                    question_text = (
+                        msg.question_text or "Claude has a question."
                     )
-                    continue
+                    # Build spoken prompt with numbered options
+                    parts = [question_text]
+                    for i, opt in enumerate(self._pending_options, 1):
+                        label = (
+                            opt.get("label", opt)
+                            if isinstance(opt, dict)
+                            else str(opt)
+                        )
+                        parts.append(f"Option {i}: {label}.")
+                    await self._speak(" ".join(parts))
 
-                self._pending_question_id = msg.question_id
-                # Build options list for voice_intent parsing
-                options_raw = msg.options or []
-                self._pending_options = [
-                    {"label": opt} if isinstance(opt, str) else opt
-                    for opt in options_raw
-                ]
+                elif msg.msg_type in (
+                    ClaudeMessageType.ASSISTANT_MESSAGE,
+                    ClaudeMessageType.RESULT,
+                ):
+                    # Summarize accumulated response and speak it
+                    response_text = self._response_buffer.strip()
+                    self._response_buffer = ""
 
-                question_text = msg.question_text or "Claude has a question."
-                # Build spoken prompt with numbered options
-                parts = [question_text]
-                for i, opt in enumerate(self._pending_options, 1):
-                    label = opt.get("label", opt) if isinstance(opt, dict) else str(opt)
-                    parts.append(f"Option {i}: {label}.")
-                await self._speak(" ".join(parts))
-
-            elif msg.msg_type in (
-                ClaudeMessageType.ASSISTANT_MESSAGE,
-                ClaudeMessageType.RESULT,
-            ):
-                # Summarize accumulated response and speak it
-                response_text = self._response_buffer.strip()
-                self._response_buffer = ""
-
-                if response_text:
-                    spoken = summarize(response_text)
-                    if spoken:
-                        try:
-                            self._sm.on_response_ready()
-                        except ValueError:
-                            logger.debug(
-                                "Ignoring response_ready in state %s",
-                                self._sm.state.name,
-                            )
-                        await self._speak(spoken)
+                    if response_text:
+                        spoken = summarize(response_text)
+                        if spoken:
+                            try:
+                                self._sm.on_response_ready()
+                            except ValueError:
+                                logger.debug(
+                                    "Ignoring response_ready in state %s",
+                                    self._sm.state.name,
+                                )
+                            await self._speak(spoken)
 
     # -- TTS with mic management ----------------------------------------------
 

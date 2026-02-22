@@ -17,3 +17,12 @@ class TestSTTEventQueue:
         # The real test: _handle_stt_event should not call get_event_loop()
         source = inspect.getsource(Flow._handle_stt_event)
         assert "get_event_loop" not in source, "Must not use deprecated get_event_loop()"
+
+
+class TestStateLock:
+    """I5: Flow must serialize state transitions."""
+
+    def test_flow_has_state_lock(self):
+        """Flow should have an asyncio.Lock for state serialization."""
+        source = inspect.getsource(Flow)
+        assert "asyncio.Lock" in source, "Flow must use asyncio.Lock for state transitions"
