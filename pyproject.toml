@@ -12,6 +12,8 @@ dependencies = [
     "sounddevice>=0.5.0",
     "numpy>=1.24.0",
     "python-dotenv>=1.0.0",
+    "claude-agent-sdk>=0.1.39",
+    "textual>=8.0.0",
 ]
 
 [project.optional-dependencies]
