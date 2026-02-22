@@ -5,7 +5,14 @@ from dotenv import load_dotenv
 
 @dataclass
 class Config:
-    sarvam_api_key: str
+    sarvam_api_key: str = ""
+    # Provider selection
+    stt_provider: str = "sarvam"  # sarvam | deepgram | whisper
+    tts_provider: str = "sarvam"  # sarvam | elevenlabs | openai
+    # Claude settings
+    claude_model: str | None = None
+    claude_permission_mode: str = "default"
+    # Sarvam STT/TTS settings
     stt_model: str = "saaras:v3"
     stt_mode: str = "transcribe"
     tts_model: str = "bulbul:v3"
@@ -20,6 +27,16 @@ class Config:
     def from_env(cls) -> "Config":
         load_dotenv()
         api_key = os.environ.get("SARVAM_API_KEY", "")
-        if not api_key:
-            raise ValueError("SARVAM_API_KEY environment variable is required")
-        return cls(sarvam_api_key=api_key)
+        stt_provider = os.environ.get("STT_PROVIDER", "sarvam")
+        tts_provider = os.environ.get("TTS_PROVIDER", "sarvam")
+        claude_model = os.environ.get("CLAUDE_MODEL") or None
+        claude_permission_mode = os.environ.get(
+            "CLAUDE_PERMISSION_MODE", "default"
+        )
+        return cls(
+            sarvam_api_key=api_key,
+            stt_provider=stt_provider,
+            tts_provider=tts_provider,
+            claude_model=claude_model,
+            claude_permission_mode=claude_permission_mode,
+        )
