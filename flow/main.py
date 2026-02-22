@@ -1,0 +1,313 @@
+"""Main conversation loop orchestrating voice dialog with Claude Code."""
+
+import argparse
+import asyncio
+import logging
+
+from flow.audio import MicCapture, Speaker
+from flow.claude_bridge import (
+    ClaudeBridge,
+    ClaudeMessage,
+    ClaudeMessageType,
+    build_option_selection,
+    build_tool_approval,
+    build_user_message,
+)
+from flow.config import Config
+from flow.state_machine import FlowState, StateMachine
+from flow.stt import STTEvent, STTEventType, STTStream
+from flow.summarizer import summarize
+from flow.tts import TTSStream
+from flow.voice_intent import parse_option_choice, parse_yes_no
+
+logger = logging.getLogger(__name__)
+
+
+class Flow:
+    """Orchestrates the voice conversation loop between user and Claude Code.
+
+    Ties together microphone capture, speech-to-text, the Claude Code bridge,
+    text-to-speech, and a state machine that governs valid transitions.
+    """
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+
+        # State machine
+        self._sm = StateMachine(on_transition=self._on_transition)
+
+        # Audio I/O
+        self._mic = MicCapture(sample_rate=config.sample_rate)
+        self._speaker = Speaker(sample_rate=config.sample_rate)
+
+        # STT / TTS
+        self._stt = STTStream(config, self._mic)
+        self._tts = TTSStream(config, self._speaker)
+
+        # Claude Code bridge
+        self._bridge = ClaudeBridge()
+
+        # Accumulated transcript from current utterance
+        self._transcript_buffer: str = ""
+
+        # Accumulated response text from Claude (text deltas)
+        self._response_buffer: str = ""
+
+        # Permission / question context for routing answers
+        self._pending_tool_use_id: str | None = None
+        self._pending_question_id: str | None = None
+        self._pending_options: list[dict] | None = None
+
+    # -- State machine callback -----------------------------------------------
+
+    def _on_transition(self, old: FlowState, new: FlowState) -> None:
+        logger.debug("State: %s -> %s", old.name, new.name)
+
+    # -- Public entry point ---------------------------------------------------
+
+    async def run(self) -> None:
+        """Start all components and run the conversation loop."""
+        # Start audio devices
+        self._mic.start()
+        self._speaker.start()
+
+        # Start Claude Code subprocess
+        await self._bridge.start()
+
+        print("Flow: Listening. Speak to begin.")
+
+        # Launch STT loop and Claude reader as concurrent tasks
+        stt_task = asyncio.create_task(self._run_stt())
+        claude_task = asyncio.create_task(self._process_claude_output())
+
+        try:
+            await asyncio.gather(stt_task, claude_task)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            pass
+        finally:
+            await self._shutdown()
+
+    # -- STT event loop -------------------------------------------------------
+
+    async def _run_stt(self) -> None:
+        """Start the STT stream and dispatch events."""
+        await self._stt.start(on_event=self._handle_stt_event)
+
+    def _handle_stt_event(self, event: STTEvent) -> None:
+        """Handle a single STT event from the Sarvam stream."""
+        if event.event_type == STTEventType.SPEECH_START:
+            try:
+                self._sm.on_speech_start()
+                self._transcript_buffer = ""
+            except ValueError:
+                logger.debug(
+                    "Ignoring speech_start in state %s", self._sm.state.name
+                )
+
+        elif event.event_type == STTEventType.TRANSCRIPT:
+            self._transcript_buffer += event.text
+
+        elif event.event_type == STTEventType.SPEECH_END:
+            try:
+                self._sm.on_speech_end()
+            except ValueError:
+                logger.debug(
+                    "Ignoring speech_end in state %s", self._sm.state.name
+                )
+                return
+
+            text = self._transcript_buffer.strip()
+            self._transcript_buffer = ""
+
+            if text:
+                print(f"You: {text}")
+                # Schedule transcript handling on the event loop
+                asyncio.get_event_loop().create_task(
+                    self._handle_transcript(text)
+                )
+
+    # -- Transcript routing ---------------------------------------------------
+
+    async def _handle_transcript(self, text: str) -> None:
+        """Route a transcript to the appropriate handler based on state."""
+        state = self._sm.state
+
+        if state == FlowState.SENDING:
+            # Normal user message to Claude
+            await self._bridge.send(build_user_message(text))
+            try:
+                self._sm.on_sent_to_claude()
+            except ValueError:
+                logger.debug(
+                    "Ignoring sent_to_claude in state %s", self._sm.state.name
+                )
+
+        elif state == FlowState.PERMISSION:
+            # User answering a permission request
+            approved = parse_yes_no(text)
+            if approved is None:
+                await self._speak("Sorry, I didn't catch that. Yes or no?")
+                return
+            tool_use_id = self._pending_tool_use_id or ""
+            await self._bridge.send(build_tool_approval(tool_use_id, approved))
+            try:
+                self._sm.on_user_answered()
+            except ValueError:
+                logger.debug(
+                    "Ignoring user_answered in state %s", self._sm.state.name
+                )
+
+        elif state == FlowState.QUESTION:
+            # User answering a question / selecting an option
+            options = self._pending_options or []
+            choice = parse_option_choice(text, options)
+            if choice is None:
+                await self._speak(
+                    "Sorry, I didn't understand your selection. Please try again."
+                )
+                return
+            question_id = self._pending_question_id or ""
+            await self._bridge.send(
+                build_option_selection(question_id, [choice])
+            )
+            try:
+                self._sm.on_user_answered()
+            except ValueError:
+                logger.debug(
+                    "Ignoring user_answered in state %s", self._sm.state.name
+                )
+
+        else:
+            logger.debug(
+                "Transcript received in unexpected state %s, ignoring",
+                state.name,
+            )
+
+    # -- Claude output reader -------------------------------------------------
+
+    async def _process_claude_output(self) -> None:
+        """Read messages from Claude Code and handle each type."""
+        async for msg in self._bridge.read_messages():
+            if msg.msg_type == ClaudeMessageType.TEXT_DELTA:
+                self._response_buffer += msg.text or ""
+
+            elif msg.msg_type == ClaudeMessageType.PERMISSION_REQUEST:
+                try:
+                    self._sm.on_permission_request()
+                except ValueError:
+                    logger.debug(
+                        "Ignoring permission_request in state %s",
+                        self._sm.state.name,
+                    )
+                    continue
+
+                self._pending_tool_use_id = msg.tool_use_id
+                tool_name = msg.tool_name or "a tool"
+                prompt = f"Claude wants to use {tool_name}. Allow? Yes or no."
+                await self._speak(prompt)
+
+            elif msg.msg_type == ClaudeMessageType.QUESTION:
+                try:
+                    self._sm.on_question()
+                except ValueError:
+                    logger.debug(
+                        "Ignoring question in state %s", self._sm.state.name
+                    )
+                    continue
+
+                self._pending_question_id = msg.question_id
+                # Build options list for voice_intent parsing
+                options_raw = msg.options or []
+                self._pending_options = [
+                    {"label": opt} if isinstance(opt, str) else opt
+                    for opt in options_raw
+                ]
+
+                question_text = msg.question_text or "Claude has a question."
+                # Build spoken prompt with numbered options
+                parts = [question_text]
+                for i, opt in enumerate(self._pending_options, 1):
+                    label = opt.get("label", opt) if isinstance(opt, dict) else str(opt)
+                    parts.append(f"Option {i}: {label}.")
+                await self._speak(" ".join(parts))
+
+            elif msg.msg_type in (
+                ClaudeMessageType.ASSISTANT_MESSAGE,
+                ClaudeMessageType.RESULT,
+            ):
+                # Summarize accumulated response and speak it
+                response_text = self._response_buffer.strip()
+                self._response_buffer = ""
+
+                if response_text:
+                    spoken = summarize(response_text)
+                    if spoken:
+                        try:
+                            self._sm.on_response_ready()
+                        except ValueError:
+                            logger.debug(
+                                "Ignoring response_ready in state %s",
+                                self._sm.state.name,
+                            )
+                        await self._speak(spoken)
+
+    # -- TTS with mic management ----------------------------------------------
+
+    async def _speak(self, text: str) -> None:
+        """Speak text via TTS, pausing the mic to prevent feedback."""
+        print(f"Flow: {text}")
+
+        self._mic.pause()
+        try:
+            await self._tts.speak(text)
+        finally:
+            # Wait before resuming mic to avoid picking up tail-end audio
+            await asyncio.sleep(self._config.feedback_delay_ms / 1000.0)
+            self._mic.resume()
+
+        # Transition back to IDLE if we were in SPEAKING
+        try:
+            self._sm.on_speaking_done()
+        except ValueError:
+            logger.debug(
+                "Ignoring speaking_done in state %s", self._sm.state.name
+            )
+
+    # -- Shutdown -------------------------------------------------------------
+
+    async def _shutdown(self) -> None:
+        """Stop all components gracefully."""
+        self._stt.stop()
+        self._mic.stop()
+        self._speaker.stop()
+        await self._bridge.stop()
+
+
+def cli() -> None:
+    """Command-line entry point for Flow."""
+    parser = argparse.ArgumentParser(
+        description="Flow: Voice interface for Claude Code"
+    )
+    parser.add_argument(
+        "--language",
+        type=str,
+        default=None,
+        help="Language code for STT/TTS (e.g. en-IN, hi-IN)",
+    )
+    parser.add_argument(
+        "--speaker",
+        type=str,
+        default=None,
+        help="TTS speaker voice name (e.g. shubh, meera)",
+    )
+    args = parser.parse_args()
+
+    config = Config.from_env()
+
+    if args.language:
+        config.language_code = args.language
+    if args.speaker:
+        config.tts_speaker = args.speaker
+
+    flow = Flow(config)
+    asyncio.run(flow.run())
