@@ -439,3 +439,54 @@ class TestClaudeMessageType:
         assert ClaudeMessageType.ASSISTANT_MESSAGE
         assert ClaudeMessageType.RESULT
         assert ClaudeMessageType.UNKNOWN
+
+
+# ── ClaudeBridge.stop() tests ──────────────────────────────────────
+
+
+class TestClaudeBridgeStop:
+    """I2: stop() must not hang indefinitely."""
+
+    @pytest.mark.asyncio
+    async def test_stop_escalates_to_kill_on_timeout(self):
+        """If SIGTERM doesn't work within timeout, use SIGKILL."""
+        import asyncio
+        from flow.claude_bridge import ClaudeBridge
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        bridge = ClaudeBridge()
+        mock_proc = AsyncMock()
+        mock_proc.returncode = None
+        # wait() after kill() should succeed normally
+        mock_proc.wait = AsyncMock(return_value=None)
+        mock_proc.terminate = MagicMock()
+        mock_proc.kill = MagicMock()
+        bridge._process = mock_proc
+
+        with patch("asyncio.wait_for", side_effect=asyncio.TimeoutError):
+            await bridge.stop()
+
+        mock_proc.terminate.assert_called_once()
+        mock_proc.kill.assert_called_once()
+        assert bridge._process is None
+
+    @pytest.mark.asyncio
+    async def test_stop_normal_termination(self):
+        """Normal termination should not escalate to kill."""
+        import asyncio
+        from flow.claude_bridge import ClaudeBridge
+        from unittest.mock import AsyncMock, MagicMock
+
+        bridge = ClaudeBridge()
+        mock_proc = AsyncMock()
+        mock_proc.returncode = None
+        mock_proc.wait = AsyncMock(return_value=0)
+        mock_proc.terminate = MagicMock()
+        mock_proc.kill = MagicMock()
+        bridge._process = mock_proc
+
+        await bridge.stop()
+
+        mock_proc.terminate.assert_called_once()
+        mock_proc.kill.assert_not_called()
+        assert bridge._process is None

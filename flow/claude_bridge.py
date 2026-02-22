@@ -246,7 +246,11 @@ class ClaudeBridge:
         if self._process is not None:
             try:
                 self._process.terminate()
-                await self._process.wait()
+                try:
+                    await asyncio.wait_for(self._process.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    self._process.kill()
+                    await self._process.wait()
             except ProcessLookupError:
                 pass  # Already exited
             finally:
