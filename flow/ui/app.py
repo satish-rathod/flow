@@ -402,7 +402,10 @@ class FlowApp(App):
             # Accumulate into buffer — flush via debounce timer
             self._response_buffer += text + "\n"
             if len(self._response_buffer) > 1000:
-                # Large buffer — flush immediately
+                # Large buffer — flush immediately; cancel pending timer first
+                if self._bridge_flush_handle is not None:
+                    self._bridge_flush_handle.cancel()
+                    self._bridge_flush_handle = None
                 self._flush_bridge_buffer()
             else:
                 # Reset debounce timer
