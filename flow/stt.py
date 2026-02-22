@@ -2,11 +2,11 @@
 
 import asyncio
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
-from typing import Callable
+from typing import Any, Callable
 
-from sarvamai import AsyncSarvamAI
+from sarvamai import AsyncSarvamAI, SpeechToTextStreamingResponse
 
 from flow.config import Config
 from flow.audio import MicCapture
@@ -29,28 +29,34 @@ class STTEvent:
     text: str = ""
 
 
-def parse_stt_event(event: dict) -> STTEvent:
-    """Parse a raw Sarvam STT WebSocket event dict into an STTEvent.
+def parse_stt_event(message: Any) -> STTEvent:
+    """Parse a Sarvam STT streaming response into an STTEvent.
 
-    Mapping:
-        {"type": "speech_start"}            -> STTEvent(SPEECH_START)
-        {"type": "speech_end"}              -> STTEvent(SPEECH_END)
-        {"type": "transcript", "text": ..}  -> STTEvent(TRANSCRIPT, text=...)
-        anything else                       -> STTEvent(UNKNOWN)
+    The Sarvam SDK returns SpeechToTextStreamingResponse pydantic objects:
+        type="events", data.signal_type="START_SPEECH" -> SPEECH_START
+        type="events", data.signal_type="END_SPEECH"   -> SPEECH_END
+        type="data",   data.transcript="..."            -> TRANSCRIPT
+        anything else                                   -> UNKNOWN
     """
-    event_type_str = event.get("type", "")
+    try:
+        msg_type = getattr(message, "type", None)
+        data = getattr(message, "data", None)
 
-    if event_type_str == "speech_start":
-        return STTEvent(event_type=STTEventType.SPEECH_START)
+        if msg_type == "events" and data is not None:
+            signal = getattr(data, "signal_type", None)
+            if signal == "START_SPEECH":
+                return STTEvent(event_type=STTEventType.SPEECH_START)
+            if signal == "END_SPEECH":
+                return STTEvent(event_type=STTEventType.SPEECH_END)
 
-    if event_type_str == "speech_end":
-        return STTEvent(event_type=STTEventType.SPEECH_END)
-
-    if event_type_str == "transcript":
-        return STTEvent(
-            event_type=STTEventType.TRANSCRIPT,
-            text=event.get("text", ""),
-        )
+        if msg_type == "data" and data is not None:
+            transcript = getattr(data, "transcript", "")
+            return STTEvent(
+                event_type=STTEventType.TRANSCRIPT,
+                text=transcript or "",
+            )
+    except Exception:
+        pass
 
     return STTEvent(event_type=STTEventType.UNKNOWN)
 
