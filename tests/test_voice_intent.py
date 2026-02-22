@@ -176,6 +176,53 @@ class TestParseOptionByOrdinal:
         assert parse_option_choice("4th", self.OPTIONS) == "Redis"
 
 
+class TestParseOptionByExtendedOrdinal:
+    """Option selection by extended ordinal words (5th-10th)."""
+
+    OPTIONS = [
+        {"label": "Opt1"}, {"label": "Opt2"}, {"label": "Opt3"},
+        {"label": "Opt4"}, {"label": "Opt5"}, {"label": "Opt6"},
+        {"label": "Opt7"}, {"label": "Opt8"}, {"label": "Opt9"},
+        {"label": "Opt10"},
+    ]
+
+    def test_fifth(self):
+        assert parse_option_choice("fifth", self.OPTIONS) == "Opt5"
+
+    def test_sixth(self):
+        assert parse_option_choice("sixth", self.OPTIONS) == "Opt6"
+
+    def test_seventh(self):
+        assert parse_option_choice("seventh", self.OPTIONS) == "Opt7"
+
+    def test_eighth(self):
+        assert parse_option_choice("eighth", self.OPTIONS) == "Opt8"
+
+    def test_ninth(self):
+        assert parse_option_choice("ninth", self.OPTIONS) == "Opt9"
+
+    def test_tenth(self):
+        assert parse_option_choice("tenth", self.OPTIONS) == "Opt10"
+
+    def test_5th(self):
+        assert parse_option_choice("5th", self.OPTIONS) == "Opt5"
+
+    def test_6th(self):
+        assert parse_option_choice("6th", self.OPTIONS) == "Opt6"
+
+    def test_7th(self):
+        assert parse_option_choice("7th", self.OPTIONS) == "Opt7"
+
+    def test_8th(self):
+        assert parse_option_choice("8th", self.OPTIONS) == "Opt8"
+
+    def test_9th(self):
+        assert parse_option_choice("9th", self.OPTIONS) == "Opt9"
+
+    def test_10th(self):
+        assert parse_option_choice("10th", self.OPTIONS) == "Opt10"
+
+
 class TestParseOptionByName:
     """Option selection by name match."""
 
