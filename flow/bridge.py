@@ -44,6 +44,30 @@ DEFAULT_PORT = 9712
 OUTPUT_BUFFER_LINES = 200
 
 
+def _split_key_sequence(keys: str) -> list[str]:
+    """Split a keystroke string into individual key events.
+
+    Escape sequences (ESC [ ...) are kept as single units.
+    Plain characters are split individually.
+    """
+    parts: list[str] = []
+    i = 0
+    while i < len(keys):
+        if keys[i] == "\x1b" and i + 1 < len(keys) and keys[i + 1] == "[":
+            # CSI escape sequence: ESC [ (params) final_byte
+            j = i + 2
+            while j < len(keys) and keys[j] not in "ABCDEFGHJKSTfmnsulh~":
+                j += 1
+            if j < len(keys):
+                j += 1  # include the final byte
+            parts.append(keys[i:j])
+            i = j
+        else:
+            parts.append(keys[i])
+            i += 1
+    return parts
+
+
 @dataclass
 class BridgeMessage:
     """A message in the bridge WebSocket protocol."""
@@ -333,6 +357,47 @@ class FlowBridge:
         except OSError:
             return None
 
+    async def _write_to_pty(self, text: str) -> None:
+        """Write text to the pty master, simulating keyboard input.
+
+        Claude Code's ink-based TUI processes stdin data events in
+        bulk.  When the text body and the Enter keypress (\\r) arrive
+        in the same ``os.write()`` call, ink may treat \\r as part of
+        the text rather than a submit action.
+
+        To work around this we:
+        1. Write the text body (everything before the trailing \\r/\\n).
+        2. Wait a short delay so ink processes the text.
+        3. Write \\r separately so ink sees it as a distinct keypress.
+        """
+        if self._master_fd is None:
+            return
+
+        # Split trailing Enter (\\r or \\n) from body
+        enter = b""
+        if text.endswith("\r") or text.endswith("\n"):
+            enter = text[-1:].encode("utf-8")
+            body = text[:-1]
+        else:
+            body = text
+
+        try:
+            if body:
+                body_bytes = body.encode("utf-8")
+                logger.info(
+                    "Writing %d body bytes to pty: %s",
+                    len(body_bytes), body_bytes.hex()[:40],
+                )
+                os.write(self._master_fd, body_bytes)
+
+            if enter:
+                # Small delay so the TUI processes the text first
+                await asyncio.sleep(0.05)
+                os.write(self._master_fd, enter)
+                logger.info("Wrote Enter (0x%s) to pty fd=%d", enter.hex(), self._master_fd)
+        except OSError as e:
+            logger.warning("Failed to write to pty: %s", e)
+
     async def _restart_with_continue(self) -> None:
         """Restart Claude with --continue flag for session succession."""
         if self._master_fd is not None:
@@ -396,13 +461,22 @@ class FlowBridge:
             text = msg.data.get("text", "")
             logger.info("Input from WS client: %r (len=%d)", text[:60], len(text))
             if text and self._master_fd is not None:
-                encoded = text.encode("utf-8")
-                logger.info("Writing %d bytes to pty: %s", len(encoded), encoded.hex()[:40])
+                await self._write_to_pty(text)
+
+        elif msg.type == "keys":
+            # Raw keystrokes — split into individual events with delays
+            # so ink TUI processes each before the next arrives
+            keys = msg.data.get("text", "")
+            logger.info("Keys from WS client: %r (len=%d)", keys[:60], len(keys))
+            if keys and self._master_fd is not None:
+                parts = _split_key_sequence(keys)
                 try:
-                    written = os.write(self._master_fd, encoded)
-                    logger.info("Wrote %d bytes to pty fd=%d OK", written, self._master_fd)
+                    for i, part in enumerate(parts):
+                        os.write(self._master_fd, part.encode("utf-8"))
+                        if i < len(parts) - 1:
+                            await asyncio.sleep(0.1)
                 except OSError as e:
-                    logger.warning("Failed to write to pty: %s", e)
+                    logger.warning("Failed to write keys to pty: %s", e)
 
         elif msg.type == "control":
             action = msg.data.get("action", "")

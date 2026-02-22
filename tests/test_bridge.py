@@ -2,7 +2,7 @@
 
 import json
 import pytest
-from flow.bridge import BridgeMessage, FlowBridge, DEFAULT_PORT, OUTPUT_BUFFER_LINES
+from flow.bridge import BridgeMessage, FlowBridge, DEFAULT_PORT, OUTPUT_BUFFER_LINES, _split_key_sequence
 
 
 class TestBridgeMessage:
@@ -116,6 +116,44 @@ class TestBridgeProtocol:
         parsed = json.loads(msg.to_json())
         assert parsed["type"] == "control"
         assert parsed["action"] == "interrupt"
+
+
+class TestSplitKeySequence:
+    """Tests for splitting raw keystroke strings into individual events."""
+
+    def test_single_char(self):
+        assert _split_key_sequence("y") == ["y"]
+
+    def test_single_escape_sequence(self):
+        assert _split_key_sequence("\x1b[B") == ["\x1b[B"]
+
+    def test_arrow_then_enter(self):
+        assert _split_key_sequence("\x1b[B\r") == ["\x1b[B", "\r"]
+
+    def test_two_arrows_then_enter(self):
+        assert _split_key_sequence("\x1b[B\x1b[B\r") == ["\x1b[B", "\x1b[B", "\r"]
+
+    def test_plain_text_chars(self):
+        assert _split_key_sequence("abc") == ["a", "b", "c"]
+
+    def test_empty_string(self):
+        assert _split_key_sequence("") == []
+
+    def test_just_enter(self):
+        assert _split_key_sequence("\r") == ["\r"]
+
+    def test_mixed_escape_and_plain(self):
+        assert _split_key_sequence("y\x1b[B\r") == ["y", "\x1b[B", "\r"]
+
+
+class TestKeysMessageFormat:
+    """Tests for the 'keys' WebSocket message type."""
+
+    def test_keys_message_format(self):
+        msg = BridgeMessage(type="keys", data={"text": "\x1b[B\r"})
+        parsed = json.loads(msg.to_json())
+        assert parsed["type"] == "keys"
+        assert parsed["text"] == "\x1b[B\r"
 
 
 class TestConstants:
