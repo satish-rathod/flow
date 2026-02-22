@@ -77,7 +77,16 @@ class MicCapture:
         if self._stream is None:
             raise RuntimeError("MicCapture is not started — call start() first")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._queue.get)
+
+        def _get_with_timeout() -> bytes:
+            while True:
+                try:
+                    return self._queue.get(timeout=0.5)
+                except queue.Empty:
+                    if self._stream is None or not self._stream.active:
+                        raise RuntimeError("MicCapture stream has stopped")
+
+        return await loop.run_in_executor(None, _get_with_timeout)
 
 
 class Speaker:
