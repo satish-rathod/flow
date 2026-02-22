@@ -33,6 +33,7 @@ from flow.ui.widgets.audio_meter import AudioMeter
 from flow.ui.widgets.voice_indicator import VoiceIndicator
 from flow.ui.screens.permission import PermissionScreen
 from flow.ui.screens.session_picker import SessionPicker
+from flow.voice_intent import parse_yes_no, _ORDINALS, _ORDINAL_RE, _NUMBER_RE
 
 from claude_agent_sdk.types import (
     PermissionResult,
@@ -102,8 +103,18 @@ class FlowApp(App):
         self._transcript_buffer: str = ""
         self._muted: bool = False
 
+        # Speech-end debounce — waits before flushing so brief pauses
+        # don't split one thought into multiple messages.
+        self._speech_debounce_handle: asyncio.TimerHandle | None = None
+        self._SPEECH_DEBOUNCE_SECS: float = 1.5
+
         # Permission flow — bridges async SDK callback with PermissionScreen
         self._permission_future: asyncio.Future[bool] | None = None
+
+        # Bridge output debounce — coalesces small fragments into larger chunks
+        self._bridge_flush_handle: asyncio.TimerHandle | None = None
+        self._BRIDGE_FLUSH_SECS: float = 0.5
+        self._last_response_text: str = ""
 
     # -- Compose ---------------------------------------------------------------
 
@@ -281,52 +292,107 @@ class FlowApp(App):
             msg_count = 0
             async for msg in self._bridge_client.read_messages():
                 msg_count += 1
-                _dbg.debug(
-                    "Bridge msg #%d: type=%s text=%r",
-                    msg_count,
-                    msg.msg_type,
-                    (msg.text or "")[:80],
-                )
+                # Only log non-TEXT_DELTA or every 50th TEXT_DELTA to reduce noise
+                if msg.msg_type != FlowMessageType.TEXT_DELTA or msg_count % 50 == 0:
+                    _dbg.debug(
+                        "Bridge msg #%d: type=%s text=%r",
+                        msg_count,
+                        msg.msg_type,
+                        (msg.text or "")[:60],
+                    )
                 await self._handle_bridge_message(msg)
         except Exception:
             logger.exception("Bridge reader error")
             _dbg.exception("Bridge reader error")
 
-    async def _handle_bridge_message(self, msg: FlowMessage) -> None:
-        """Handle messages from bridge mode (raw terminal output)."""
-        import re
+    # Comprehensive ANSI escape sequence pattern
+    _ANSI_RE = __import__("re").compile(
+        r"\x1b"
+        r"(?:"
+        r"\[[^@-~]*[@-~]"        # CSI: ESC [ (params) final_byte
+        r"|\][^\x07]*\x07"       # OSC: ESC ] ... BEL
+        r"|\][^\x1b]*\x1b\\"     # OSC: ESC ] ... ST
+        r"|[()][0-9A-Za-z]"      # Charset: ESC ( or ) designator
+        r"|[a-zA-Z]"             # Two-char: ESC letter
+        r"|[=>]"                 # Keypad modes
+        r")"
+    )
 
+    # TUI noise patterns to filter out
+    _NOISE_RE = __import__("re").compile(
+        r"^[\s─━│┌┐└┘├┤┬┴┼╭╮╰╯═║✻✳✶✢✦✧·•◆◇▶▷△▽○●\|]*$"  # box/spinner chars only
+    )
+
+    async def _handle_bridge_message(self, msg: FlowMessage) -> None:
+        """Handle messages from bridge mode (raw terminal output).
+
+        Strips ANSI escape sequences and filters out TUI chrome (spinners,
+        dividers, cursor positioning, status bar) to show only meaningful
+        Claude responses.
+        """
         if msg.msg_type == FlowMessageType.TEXT_DELTA:
             raw = msg.text or ""
             if not raw.strip():
                 return
 
-            # Strip ANSI escape sequences to get readable text
-            clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
-            clean = re.sub(r"\x1b\][^\x07]*\x07", "", clean)  # OSC sequences
-            clean = re.sub(r"\x1b[^[\]0-9;a-zA-Z]", "", clean)
+            # Strip ALL ANSI escape sequences
+            clean = self._ANSI_RE.sub("", raw)
             clean = clean.replace("\r", "")
 
-            # Filter out empty/whitespace-only chunks
-            stripped = clean.strip()
-            if not stripped:
+            # Extract meaningful lines, filtering out TUI noise
+            lines = clean.split("\n")
+            meaningful = []
+            for line in lines:
+                s = line.strip()
+                if not s:
+                    continue
+                # Strip leading box-drawing characters
+                s = s.lstrip("\u2502\u251c\u2524\u250c\u2510\u2514\u2518\u2500\u2501\u2550\u2551|")
+                s = s.strip()
+                # Skip TUI chrome
+                if self._NOISE_RE.match(s):
+                    continue
+                if len(s) <= 2:
+                    continue  # Single chars (cursor artifacts)
+                # Skip known status/UI text
+                if any(noise in s for noise in (
+                    "ctrl+g to edit",
+                    "esc to interrupt",
+                    "? for shortcuts",
+                    "MCP server needs auth",
+                    "for shortcuts",
+                    "Tempering",
+                    "Thinking",
+                    "Running",
+                    "Writing",
+                    "Reading",
+                    "Searching",
+                    "Compiling",
+                    "Installing",
+                )):
+                    continue
+                meaningful.append(s)
+
+            if not meaningful:
                 return
 
-            _dbg.debug("Bridge text (cleaned): %r", stripped[:80])
+            text = "\n".join(meaningful)
+            _dbg.debug("Bridge meaningful: %r", text[:100])
 
-            # Accumulate and periodically flush to panel
-            self._response_buffer += clean
-            # Flush on newlines or when buffer gets large
-            if "\n" in clean or len(self._response_buffer) > 200:
-                text = self._response_buffer.strip()
-                self._response_buffer = ""
-                if text:
-                    _dbg.debug("Flushing to panel: %r", text[:80])
-                    panel = self.query_one("#response-panel", ResponsePanel)
-                    panel.add_response(
-                        text[:200] + ("..." if len(text) > 200 else ""),
-                        full_text=text,
-                    )
+            # Accumulate into buffer — flush via debounce timer
+            self._response_buffer += text + "\n"
+            if len(self._response_buffer) > 1000:
+                # Large buffer — flush immediately
+                self._flush_bridge_buffer()
+            else:
+                # Reset debounce timer
+                if self._bridge_flush_handle is not None:
+                    self._bridge_flush_handle.cancel()
+                loop = asyncio.get_event_loop()
+                self._bridge_flush_handle = loop.call_later(
+                    self._BRIDGE_FLUSH_SECS,
+                    self._flush_bridge_buffer,
+                )
 
         elif msg.msg_type == FlowMessageType.SYSTEM:
             if msg.session_id:
@@ -349,6 +415,23 @@ class FlowApp(App):
                     full_text=text,
                 )
 
+    def _flush_bridge_buffer(self) -> None:
+        """Flush accumulated bridge output to the ResponsePanel."""
+        self._bridge_flush_handle = None
+        buffered = self._response_buffer.strip()
+        self._response_buffer = ""
+        if not buffered:
+            return
+        # Deduplicate — skip if identical to last entry
+        if buffered == self._last_response_text:
+            return
+        self._last_response_text = buffered
+        panel = self.query_one("#response-panel", ResponsePanel)
+        panel.add_response(
+            buffered[:200] + ("..." if len(buffered) > 200 else ""),
+            full_text=buffered,
+        )
+
     # -- STT event handling ----------------------------------------------------
 
     def _handle_stt_event(self, event: STTEvent) -> None:
@@ -361,12 +444,33 @@ class FlowApp(App):
         self.call_later(self._process_stt_event, event)
 
     def _process_stt_event(self, event: STTEvent) -> None:
-        """Process STT event on the main thread."""
+        """Process STT event on the main thread.
+
+        Uses a debounce timer on SPEECH_END so that brief pauses in
+        speech don't split a single thought into multiple messages.
+        When SPEECH_END fires, a timer starts.  If SPEECH_START fires
+        within the window the timer is cancelled and accumulation
+        continues.  Only when the timer expires is the transcript
+        flushed and sent.
+        """
         _dbg.debug(
-            "STT event: %s text=%r state=%s",
+            "STT event: %s text=%r state=%s debounce=%s",
             event.event_type, (event.text or "")[:50], self._sm.state,
+            self._speech_debounce_handle is not None,
         )
         if event.event_type == STTEventType.SPEECH_START:
+            # If debounce timer is running, speech is continuing after
+            # a brief pause — cancel the timer and keep accumulating.
+            if self._speech_debounce_handle is not None:
+                self._speech_debounce_handle.cancel()
+                self._speech_debounce_handle = None
+                _dbg.debug(
+                    "Debounce cancelled — speech continued, buffer=%r",
+                    self._transcript_buffer[:80],
+                )
+                # Already in LISTENING — don't reset the transcript buffer
+                return
+
             try:
                 self._sm.on_speech_start()
                 _dbg.debug("speech_start OK -> %s", self._sm.state)
@@ -382,23 +486,44 @@ class FlowApp(App):
             self.query_one("#transcript-bar", TranscriptBar).update_transcript(
                 self._transcript_buffer
             )
-            # Sarvam may send transcript after speech_end, so flush if
-            # we're already in SENDING state.
+            # Sarvam may send transcript after debounce fired (state
+            # already SENDING) — flush the late arrival immediately.
             if self._sm.state == FlowState.SENDING:
                 _dbg.debug("Late transcript in SENDING state — flushing")
                 self._flush_transcript()
 
         elif event.event_type == STTEventType.SPEECH_END:
-            try:
-                self._sm.on_speech_end()
-                _dbg.debug("speech_end OK -> %s", self._sm.state)
-            except ValueError as e:
-                _dbg.debug("speech_end REJECTED: %s (state=%s)", e, self._sm.state)
-                return
-            if self._transcript_buffer.strip():
-                self._flush_transcript()
-            else:
-                _dbg.debug("speech_end with empty transcript — skipping flush")
+            # Don't transition immediately — start debounce timer.
+            # This lets brief pauses accumulate into one message.
+            if self._speech_debounce_handle is not None:
+                self._speech_debounce_handle.cancel()
+            loop = asyncio.get_event_loop()
+            self._speech_debounce_handle = loop.call_later(
+                self._SPEECH_DEBOUNCE_SECS,
+                self._debounce_speech_end_fired,
+            )
+            _dbg.debug(
+                "Debounce started (%.1fs) buffer=%r",
+                self._SPEECH_DEBOUNCE_SECS, self._transcript_buffer[:80],
+            )
+
+    def _debounce_speech_end_fired(self) -> None:
+        """Called when the debounce timer expires — finalize speech end."""
+        self._speech_debounce_handle = None
+        _dbg.debug(
+            "Debounce expired — finalizing speech_end, buffer=%r state=%s",
+            self._transcript_buffer[:80], self._sm.state,
+        )
+        try:
+            self._sm.on_speech_end()
+            _dbg.debug("speech_end OK -> %s", self._sm.state)
+        except ValueError as e:
+            _dbg.debug("speech_end REJECTED: %s (state=%s)", e, self._sm.state)
+            return
+        if self._transcript_buffer.strip():
+            self._flush_transcript()
+        else:
+            _dbg.debug("speech_end with empty transcript — skipping flush")
 
     def _flush_transcript(self) -> None:
         """Send accumulated transcript to Claude."""
@@ -414,6 +539,41 @@ class FlowApp(App):
             self._send_task = asyncio.create_task(self._send_to_claude(text))
             _dbg.debug("Created send task for: %r", text[:50])
 
+    def _parse_bridge_command(self, text: str) -> Optional[str]:
+        """Parse voice input as a bridge interactive command.
+
+        Short phrases (<=3 words) matching yes/no or ordinal/number
+        patterns are converted to pty keystrokes.  Longer text is
+        sent as normal input.
+
+        Returns keystroke string to send, or None for normal input.
+        """
+        words = text.split()
+        if len(words) > 3:
+            return None  # Too long for a command
+
+        # Yes/No → "y" or "n" (permission prompts)
+        intent = parse_yes_no(text)
+        if intent is not None:
+            return "y" if intent else "n"
+
+        # Ordinals → arrow key navigation + Enter (option selection)
+        text_lower = text.lower()
+        ordinal_match = _ORDINAL_RE.search(text_lower)
+        if ordinal_match:
+            index = _ORDINALS[ordinal_match.group(0).lower()]
+            # index is 1-based; need (index-1) Down arrows + Enter
+            return "\x1b[B" * (index - 1) + "\r"
+
+        # Bare numbers → same as ordinals
+        number_match = _NUMBER_RE.search(text)
+        if number_match:
+            index = int(number_match.group(1))
+            if 1 <= index <= 10:
+                return "\x1b[B" * (index - 1) + "\r"
+
+        return None
+
     async def _send_to_claude(self, text: str) -> None:
         """Send text to Claude and transition state."""
         _dbg.debug(
@@ -421,16 +581,28 @@ class FlowApp(App):
             text[:50], bool(self._bridge_client), bool(self._claude), self._sm.state,
         )
         if self._bridge_client:
-            # Bridge mode: inject text into pty, then return to OBSERVING
-            try:
-                await self._bridge_client.send(text)
-                _dbg.debug("Bridge send completed OK")
-            except Exception as e:
-                _dbg.exception("Bridge send FAILED: %s", e)
-                return
-            self.query_one("#response-panel", ResponsePanel).add_response(
-                f"> {text}", full_text=f"Sent: {text}",
-            )
+            # Bridge mode: check for short interactive commands first
+            command = self._parse_bridge_command(text)
+            if command:
+                try:
+                    await self._bridge_client.send_keys(command)
+                    _dbg.debug("Bridge send_keys completed OK for command=%r", text)
+                except Exception as e:
+                    _dbg.exception("Bridge send_keys FAILED: %s", e)
+                    return
+                self.query_one("#response-panel", ResponsePanel).add_response(
+                    f"\u2192 {text}", full_text=f"Voice command: {text}",
+                )
+            else:
+                try:
+                    await self._bridge_client.send(text)
+                    _dbg.debug("Bridge send completed OK")
+                except Exception as e:
+                    _dbg.exception("Bridge send FAILED: %s", e)
+                    return
+                self.query_one("#response-panel", ResponsePanel).add_response(
+                    f"> {text}", full_text=f"Sent: {text}",
+                )
             try:
                 self._sm.on_bridge_sent()
                 _dbg.debug("bridge_sent OK -> %s", self._sm.state)
@@ -642,6 +814,13 @@ class FlowApp(App):
         only self._bridge_client (the active connection). The bridge
         config is needed for reconnection in _start_session.
         """
+        # Cancel pending speech debounce timer
+        if self._speech_debounce_handle is not None:
+            self._speech_debounce_handle.cancel()
+            self._speech_debounce_handle = None
+        if self._bridge_flush_handle is not None:
+            self._bridge_flush_handle.cancel()
+            self._bridge_flush_handle = None
         if self._stt:
             self._stt.stop()
             self._stt = None
