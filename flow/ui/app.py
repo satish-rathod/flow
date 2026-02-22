@@ -116,6 +116,9 @@ class FlowApp(App):
         self._BRIDGE_FLUSH_SECS: float = 0.5
         self._last_response_text: str = ""
 
+        # Bridge prompt detection state
+        self._bridge_prompt_type: str | None = None  # "permission", "question", or None
+
     # -- Compose ---------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
@@ -323,6 +326,14 @@ class FlowApp(App):
         r"^[\s─━│┌┐└┘├┤┬┴┼╭╮╰╯═║✻✳✶✢✦✧·•◆◇▶▷△▽○●\|]*$"  # box/spinner chars only
     )
 
+    # Bridge prompt detection patterns (applied to ANSI-stripped text)
+    _BRIDGE_PERMISSION_RE = __import__("re").compile(
+        r"\u276f\s*(Yes|Allow)", __import__("re").IGNORECASE,
+    )
+    _BRIDGE_OPTION_RE = __import__("re").compile(
+        r"\u276f\s*\S+",  # ❯ followed by option text
+    )
+
     async def _handle_bridge_message(self, msg: FlowMessage) -> None:
         """Handle messages from bridge mode (raw terminal output).
 
@@ -378,6 +389,40 @@ class FlowApp(App):
 
             text = "\n".join(meaningful)
             _dbg.debug("Bridge meaningful: %r", text[:100])
+
+            # Detect interactive prompts and show styled indicators
+            if self._BRIDGE_PERMISSION_RE.search(text):
+                if self._bridge_prompt_type != "permission":
+                    self._bridge_prompt_type = "permission"
+                    panel = self.query_one("#response-panel", ResponsePanel)
+                    panel.add_response(
+                        "Permission requested \u2014 say 'yes' or 'no'",
+                        full_text=text,
+                    )
+                return  # Suppress raw prompt text
+
+            if self._BRIDGE_OPTION_RE.search(text) and any(
+                c.isdigit() for c in text
+            ):
+                if self._bridge_prompt_type != "question":
+                    self._bridge_prompt_type = "question"
+                    # Extract option lines for display
+                    option_lines = [
+                        l for l in meaningful if any(c.isdigit() for c in l)
+                    ]
+                    display = "Choose an option \u2014 say 'first', 'second', or a number"
+                    if option_lines:
+                        display += "\n" + "\n".join(
+                            f"  {l.replace(chr(0x276f), '>').strip()}"
+                            for l in option_lines[:10]
+                        )
+                    panel = self.query_one("#response-panel", ResponsePanel)
+                    panel.add_response(display, full_text=text)
+                return  # Suppress raw prompt text
+
+            # Clear prompt state when normal text arrives
+            if self._bridge_prompt_type is not None:
+                self._bridge_prompt_type = None
 
             # Accumulate into buffer — flush via debounce timer
             self._response_buffer += text + "\n"
