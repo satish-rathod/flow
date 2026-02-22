@@ -19,7 +19,10 @@ class TestFlowState:
         assert FlowState.TYPING is not None
 
     def test_state_count(self):
-        assert len(FlowState) == 8
+        assert len(FlowState) == 9
+
+    def test_observing_state_exists(self):
+        assert FlowState.OBSERVING is not None
 
 
 class TestStateMachineInit:
@@ -368,3 +371,114 @@ class TestTypingState:
         sm.on_keyboard_focus()
         with pytest.raises(ValueError):
             sm.on_speech_end()
+
+
+class TestObservingState:
+    """OBSERVING state transitions for bridge mode."""
+
+    def test_idle_to_observing(self):
+        sm = StateMachine()
+        sm.on_attach_session()
+        assert sm.state == FlowState.OBSERVING
+
+    def test_observing_to_listening(self):
+        sm = StateMachine()
+        sm.on_attach_session()
+        sm.on_speech_start()
+        assert sm.state == FlowState.LISTENING
+
+    def test_observing_to_typing(self):
+        sm = StateMachine()
+        sm.on_attach_session()
+        sm.on_keyboard_focus()
+        assert sm.state == FlowState.TYPING
+
+    def test_observing_to_speaking(self):
+        sm = StateMachine()
+        sm.on_attach_session()
+        sm.on_response_ready()
+        assert sm.state == FlowState.SPEAKING
+
+    def test_observing_to_permission(self):
+        sm = StateMachine()
+        sm.on_attach_session()
+        sm.on_permission_request()
+        assert sm.state == FlowState.PERMISSION
+
+    def test_observing_to_question(self):
+        sm = StateMachine()
+        sm.on_attach_session()
+        sm.on_question()
+        assert sm.state == FlowState.QUESTION
+
+    def test_observing_mic_is_active(self):
+        sm = StateMachine()
+        sm.on_attach_session()
+        assert sm.is_mic_active is True
+
+    def test_observing_invalid_speech_end(self):
+        sm = StateMachine()
+        sm.on_attach_session()
+        with pytest.raises(ValueError):
+            sm.on_speech_end()
+
+    def test_observing_invalid_sent_to_claude(self):
+        sm = StateMachine()
+        sm.on_attach_session()
+        with pytest.raises(ValueError):
+            sm.on_sent_to_claude()
+
+    def test_observing_full_cycle(self):
+        """Test a full cycle: attach -> speak -> process -> respond -> idle."""
+        sm = StateMachine()
+        sm.on_attach_session()
+        assert sm.state == FlowState.OBSERVING
+
+        sm.on_speech_start()
+        assert sm.state == FlowState.LISTENING
+
+        sm.on_speech_end()
+        assert sm.state == FlowState.SENDING
+
+        sm.on_sent_to_claude()
+        assert sm.state == FlowState.PROCESSING
+
+        sm.on_response_ready()
+        assert sm.state == FlowState.SPEAKING
+
+        sm.on_speaking_done()
+        assert sm.state == FlowState.IDLE
+
+    def test_bridge_sent_from_sending(self):
+        """Bridge mode: SENDING -> OBSERVING via bridge_sent."""
+        sm = StateMachine()
+        sm.on_attach_session()
+        sm.on_speech_start()
+        sm.on_speech_end()
+        assert sm.state == FlowState.SENDING
+        sm.on_bridge_sent()
+        assert sm.state == FlowState.OBSERVING
+
+    def test_bridge_sent_from_listening(self):
+        """Bridge mode: LISTENING -> OBSERVING via bridge_sent."""
+        sm = StateMachine()
+        sm.on_attach_session()
+        sm.on_speech_start()
+        assert sm.state == FlowState.LISTENING
+        sm.on_bridge_sent()
+        assert sm.state == FlowState.OBSERVING
+
+    def test_bridge_voice_cycle(self):
+        """Bridge mode: attach -> speak -> send -> back to observing."""
+        sm = StateMachine()
+        sm.on_attach_session()
+        assert sm.state == FlowState.OBSERVING
+
+        sm.on_speech_start()
+        sm.on_speech_end()
+        sm.on_bridge_sent()
+        assert sm.state == FlowState.OBSERVING
+
+        # Can speak again immediately
+        sm.on_speech_start()
+        assert sm.state == FlowState.LISTENING

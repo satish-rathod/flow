@@ -18,6 +18,8 @@ from textual.widgets import Footer, Header
 
 from flow.audio import MicCapture, Speaker
 from flow.claude_client import FlowClaudeClient, FlowMessage, FlowMessageType
+from flow.ws_client import FlowBridgeClient
+from flow.discovery import RunningBridge
 from flow.config import Config
 from flow.providers.sarvam import SarvamSTTProvider, SarvamTTSProvider
 from flow.state_machine import FlowState, StateMachine
@@ -40,6 +42,15 @@ from claude_agent_sdk.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Debug logger for tracking bridge issues — writes to ~/.flow-debug.log
+import os as _os
+_debug_handler = logging.FileHandler(_os.path.expanduser("~/.flow-debug.log"), mode="w")
+_debug_handler.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d [%(name)s] %(message)s", datefmt="%H:%M:%S"))
+_dbg = logging.getLogger("flow.debug")
+_dbg.setLevel(logging.DEBUG)
+_dbg.addHandler(_debug_handler)
+_dbg.propagate = False
 
 
 class FlowApp(App):
@@ -67,6 +78,7 @@ class FlowApp(App):
         resume_session: str | None = None,
         continue_session: bool = False,
         show_session_picker: bool = False,
+        bridge: RunningBridge | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -74,6 +86,8 @@ class FlowApp(App):
         self._resume_session = resume_session
         self._continue_session = continue_session
         self._show_session_picker = show_session_picker
+        self._bridge: RunningBridge | None = bridge
+        self._bridge_client: FlowBridgeClient | None = None
 
         # Core components (initialized in _start_session)
         self._sm = StateMachine(on_transition=self._on_state_transition)
@@ -117,12 +131,16 @@ class FlowApp(App):
 
     def _on_session_selected(self, result: tuple) -> None:
         """Handle session picker result."""
-        session_id, continue_flag = result
-        if session_id:
+        session_id, continue_flag, bridge_info = result
+        if bridge_info == "new_bridge":
+            # User wants to start a new bridge — for now treat as new session
+            pass
+        elif isinstance(bridge_info, RunningBridge):
+            self._bridge = bridge_info
+        elif session_id:
             self._resume_session = session_id
         elif continue_flag:
             self._continue_session = True
-        # Schedule the async startup
         self.call_later(self._start_session)
 
     async def _start_session(self) -> None:
@@ -132,6 +150,7 @@ class FlowApp(App):
         rather than propagated, so the TUI remains usable (e.g. in test
         environments without audio hardware).
         """
+        _dbg.debug("_start_session() called, bridge=%s", self._bridge)
         # Clean up any existing session resources (I6)
         await self._cleanup_session()
 
@@ -143,8 +162,10 @@ class FlowApp(App):
             self._speaker = Speaker(sample_rate=config.sample_rate)
             self._mic.start()
             self._speaker.start()
-        except Exception:
+            _dbg.debug("Audio devices initialized OK")
+        except Exception as e:
             logger.warning("Audio devices unavailable — voice features disabled")
+            _dbg.debug("Audio init failed: %s", e)
             self._mic = None
             self._speaker = None
 
@@ -152,35 +173,63 @@ class FlowApp(App):
         if self._mic and config.sarvam_api_key:
             try:
                 self._stt = SarvamSTTProvider(config, self._mic)
-            except Exception:
+                _dbg.debug("STT provider initialized")
+            except Exception as e:
                 logger.warning("STT provider init failed")
+                _dbg.debug("STT init failed: %s", e)
                 self._stt = None
         if self._speaker and config.sarvam_api_key:
             try:
                 self._tts = SarvamTTSProvider(config, self._speaker)
-            except Exception:
+                _dbg.debug("TTS provider initialized")
+            except Exception as e:
                 logger.warning("TTS provider init failed")
+                _dbg.debug("TTS init failed: %s", e)
                 self._tts = None
 
-        # Claude client — wire permission callback via can_use_tool
-        try:
-            self._claude = FlowClaudeClient(
-                resume_session=self._resume_session,
-                continue_session=self._continue_session,
-                model=config.claude_model,
-                permission_mode=config.claude_permission_mode,
-                can_use_tool=self._handle_tool_permission,
-            )
-            await self._claude.connect()
-        except Exception:
-            logger.warning("Claude client connection failed")
-            self._claude = None
+        # Client — either bridge mode or SDK mode
+        if self._bridge:
+            _dbg.debug("Bridge mode: connecting to %s", self._bridge.ws_url)
+            try:
+                self._bridge_client = FlowBridgeClient(self._bridge.ws_url)
+                await self._bridge_client.connect()
+                _dbg.debug("Bridge client connected OK")
+                try:
+                    self._sm.on_attach_session()
+                    _dbg.debug("State machine: attach_session -> %s", self._sm.state)
+                except ValueError as e:
+                    _dbg.debug("attach_session failed: %s (state=%s)", e, self._sm.state)
+            except Exception as e:
+                logger.warning("Bridge client connection failed")
+                _dbg.debug("Bridge connect failed: %s", e)
+                self._bridge_client = None
+        else:
+            _dbg.debug("SDK mode: creating Claude client")
+            try:
+                self._claude = FlowClaudeClient(
+                    resume_session=self._resume_session,
+                    continue_session=self._continue_session,
+                    model=config.claude_model,
+                    permission_mode=config.claude_permission_mode,
+                    can_use_tool=self._handle_tool_permission,
+                )
+                await self._claude.connect()
+                _dbg.debug("Claude client connected OK")
+            except Exception as e:
+                logger.warning("Claude client connection failed")
+                _dbg.debug("Claude connect failed: %s", e)
+                self._claude = None
 
         # Start background workers (only if subsystems are available)
         if self._stt:
             self._run_stt()
+            _dbg.debug("STT worker started")
         if self._claude:
             self._run_claude_reader()
+            _dbg.debug("Claude reader worker started")
+        if self._bridge_client:
+            self._run_bridge_reader()
+            _dbg.debug("Bridge reader worker started")
 
     # -- Background workers ----------------------------------------------------
 
@@ -199,11 +248,106 @@ class FlowApp(App):
         """Read Claude messages in background."""
         if self._claude is None:
             return
+        _dbg.debug("Claude reader loop started")
         try:
+            msg_count = 0
             async for msg in self._claude.read_messages():
+                msg_count += 1
+                _dbg.debug(
+                    "Claude msg #%d: type=%s text=%r tool=%s",
+                    msg_count,
+                    msg.msg_type,
+                    (msg.text or "")[:60],
+                    msg.tool_name,
+                )
                 await self._handle_claude_message(msg)
+            _dbg.debug("Claude reader loop ended normally after %d messages", msg_count)
         except Exception:
             logger.exception("Claude reader error")
+            _dbg.exception("Claude reader error")
+
+    @work(thread=False, exclusive=True, group="bridge")
+    async def _run_bridge_reader(self) -> None:
+        """Read bridge messages in background.
+
+        Bridge mode receives raw terminal output (ANSI escape sequences),
+        not structured SDK messages. We strip ANSI codes and display
+        meaningful text chunks in the response panel.
+        """
+        if self._bridge_client is None:
+            return
+        _dbg.debug("Bridge reader loop started")
+        try:
+            msg_count = 0
+            async for msg in self._bridge_client.read_messages():
+                msg_count += 1
+                _dbg.debug(
+                    "Bridge msg #%d: type=%s text=%r",
+                    msg_count,
+                    msg.msg_type,
+                    (msg.text or "")[:80],
+                )
+                await self._handle_bridge_message(msg)
+        except Exception:
+            logger.exception("Bridge reader error")
+            _dbg.exception("Bridge reader error")
+
+    async def _handle_bridge_message(self, msg: FlowMessage) -> None:
+        """Handle messages from bridge mode (raw terminal output)."""
+        import re
+
+        if msg.msg_type == FlowMessageType.TEXT_DELTA:
+            raw = msg.text or ""
+            if not raw.strip():
+                return
+
+            # Strip ANSI escape sequences to get readable text
+            clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
+            clean = re.sub(r"\x1b\][^\x07]*\x07", "", clean)  # OSC sequences
+            clean = re.sub(r"\x1b[^[\]0-9;a-zA-Z]", "", clean)
+            clean = clean.replace("\r", "")
+
+            # Filter out empty/whitespace-only chunks
+            stripped = clean.strip()
+            if not stripped:
+                return
+
+            _dbg.debug("Bridge text (cleaned): %r", stripped[:80])
+
+            # Accumulate and periodically flush to panel
+            self._response_buffer += clean
+            # Flush on newlines or when buffer gets large
+            if "\n" in clean or len(self._response_buffer) > 200:
+                text = self._response_buffer.strip()
+                self._response_buffer = ""
+                if text:
+                    _dbg.debug("Flushing to panel: %r", text[:80])
+                    panel = self.query_one("#response-panel", ResponsePanel)
+                    panel.add_response(
+                        text[:200] + ("..." if len(text) > 200 else ""),
+                        full_text=text,
+                    )
+
+        elif msg.msg_type == FlowMessageType.SYSTEM:
+            if msg.session_id:
+                self.query_one("#status-bar", FlowStatusBar).update_session(
+                    msg.session_id,
+                )
+            # Session successor — notify user
+            if msg.text == "session_successor":
+                panel = self.query_one("#response-panel", ResponsePanel)
+                panel.add_response("Session continued", full_text="Session continued")
+
+        elif msg.msg_type == FlowMessageType.RESULT:
+            # Session ended — flush buffer
+            text = self._response_buffer.strip()
+            self._response_buffer = ""
+            if text:
+                panel = self.query_one("#response-panel", ResponsePanel)
+                panel.add_response(
+                    text[:200] + ("..." if len(text) > 200 else ""),
+                    full_text=text,
+                )
 
     # -- STT event handling ----------------------------------------------------
 
@@ -218,50 +362,92 @@ class FlowApp(App):
 
     def _process_stt_event(self, event: STTEvent) -> None:
         """Process STT event on the main thread."""
+        _dbg.debug(
+            "STT event: %s text=%r state=%s",
+            event.event_type, (event.text or "")[:50], self._sm.state,
+        )
         if event.event_type == STTEventType.SPEECH_START:
             try:
                 self._sm.on_speech_start()
-            except ValueError:
+                _dbg.debug("speech_start OK -> %s", self._sm.state)
+            except ValueError as e:
+                _dbg.debug("speech_start REJECTED: %s (state=%s)", e, self._sm.state)
                 return
             self._transcript_buffer = ""
             self.query_one("#voice-indicator", VoiceIndicator).set_state("listening")
 
         elif event.event_type == STTEventType.TRANSCRIPT:
             self._transcript_buffer += event.text
+            _dbg.debug("Transcript buffer: %r", self._transcript_buffer[:80])
             self.query_one("#transcript-bar", TranscriptBar).update_transcript(
                 self._transcript_buffer
             )
             # Sarvam may send transcript after speech_end, so flush if
             # we're already in SENDING state.
             if self._sm.state == FlowState.SENDING:
+                _dbg.debug("Late transcript in SENDING state — flushing")
                 self._flush_transcript()
 
         elif event.event_type == STTEventType.SPEECH_END:
             try:
                 self._sm.on_speech_end()
-            except ValueError:
+                _dbg.debug("speech_end OK -> %s", self._sm.state)
+            except ValueError as e:
+                _dbg.debug("speech_end REJECTED: %s (state=%s)", e, self._sm.state)
                 return
             if self._transcript_buffer.strip():
                 self._flush_transcript()
+            else:
+                _dbg.debug("speech_end with empty transcript — skipping flush")
 
     def _flush_transcript(self) -> None:
         """Send accumulated transcript to Claude."""
         text = self._transcript_buffer.strip()
         self._transcript_buffer = ""
-        if text and self._claude:
+        _dbg.debug(
+            "_flush_transcript: text=%r bridge=%s claude=%s state=%s",
+            text[:50] if text else "", bool(self._bridge_client), bool(self._claude), self._sm.state,
+        )
+        if text and (self._claude or self._bridge_client):
             self.query_one("#transcript-bar", TranscriptBar).clear_transcript()
             self.query_one("#voice-indicator", VoiceIndicator).set_state("processing")
             self._send_task = asyncio.create_task(self._send_to_claude(text))
+            _dbg.debug("Created send task for: %r", text[:50])
 
     async def _send_to_claude(self, text: str) -> None:
         """Send text to Claude and transition state."""
-        if self._claude is None:
-            return
-        await self._claude.send(text)
-        try:
-            self._sm.on_sent_to_claude()
-        except ValueError:
-            pass
+        _dbg.debug(
+            "_send_to_claude: text=%r bridge=%s claude=%s state=%s",
+            text[:50], bool(self._bridge_client), bool(self._claude), self._sm.state,
+        )
+        if self._bridge_client:
+            # Bridge mode: inject text into pty, then return to OBSERVING
+            try:
+                await self._bridge_client.send(text)
+                _dbg.debug("Bridge send completed OK")
+            except Exception as e:
+                _dbg.exception("Bridge send FAILED: %s", e)
+                return
+            self.query_one("#response-panel", ResponsePanel).add_response(
+                f"> {text}", full_text=f"Sent: {text}",
+            )
+            try:
+                self._sm.on_bridge_sent()
+                _dbg.debug("bridge_sent OK -> %s", self._sm.state)
+            except ValueError as e:
+                _dbg.debug("bridge_sent REJECTED: %s (state=%s)", e, self._sm.state)
+        elif self._claude:
+            try:
+                await self._claude.send(text)
+                _dbg.debug("Claude SDK send completed OK")
+            except Exception as e:
+                _dbg.exception("Claude SDK send FAILED: %s", e)
+                return
+            try:
+                self._sm.on_sent_to_claude()
+                _dbg.debug("sent_to_claude OK -> %s", self._sm.state)
+            except ValueError as e:
+                _dbg.debug("sent_to_claude REJECTED: %s (state=%s)", e, self._sm.state)
 
     # -- Claude message handling -----------------------------------------------
 
@@ -384,12 +570,15 @@ class FlowApp(App):
     async def on_input_bar_submitted(self, event: InputBar.Submitted) -> None:
         """Handle keyboard input submission from InputBar."""
         state = self._sm.state
+        _dbg.debug("InputBar submitted: text=%r state=%s", event.text[:50], state)
 
-        if state == FlowState.IDLE:
+        if state in (FlowState.IDLE, FlowState.OBSERVING):
             try:
                 self._sm.on_keyboard_focus()
                 self._sm.on_keyboard_submit()
-            except ValueError:
+                _dbg.debug("Keyboard transitions OK -> %s", self._sm.state)
+            except ValueError as e:
+                _dbg.debug("Keyboard transition REJECTED: %s", e)
                 return
             await self._send_to_claude(event.text)
 
@@ -433,6 +622,7 @@ class FlowApp(App):
 
     def _on_state_transition(self, old: FlowState, new: FlowState) -> None:
         """Update UI widgets when the state machine transitions."""
+        _dbg.debug("STATE TRANSITION: %s -> %s", old.name, new.name)
         try:
             self.query_one("#status-bar", FlowStatusBar).update_state(
                 new.value.upper()
@@ -446,7 +636,12 @@ class FlowApp(App):
     # -- Shutdown --------------------------------------------------------------
 
     async def _cleanup_session(self) -> None:
-        """Release all session resources (safe to call multiple times)."""
+        """Release all session resources (safe to call multiple times).
+
+        Note: Does NOT clear self._bridge (the bridge config/target),
+        only self._bridge_client (the active connection). The bridge
+        config is needed for reconnection in _start_session.
+        """
         if self._stt:
             self._stt.stop()
             self._stt = None
@@ -459,8 +654,17 @@ class FlowApp(App):
         if self._speaker:
             self._speaker.stop()
             self._speaker = None
+        if self._bridge_client:
+            try:
+                await self._bridge_client.disconnect()
+            except Exception:
+                pass
+            self._bridge_client = None
         if self._claude:
-            await self._claude.disconnect()
+            try:
+                await self._claude.disconnect()
+            except Exception:
+                pass
             self._claude = None
 
     async def on_unmount(self) -> None:

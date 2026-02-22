@@ -15,6 +15,7 @@ class FlowState(Enum):
     QUESTION = "question"
     SPEAKING = "speaking"
     TYPING = "typing"
+    OBSERVING = "observing"
 
 
 # States where the microphone should be active.
@@ -23,6 +24,7 @@ _MIC_ACTIVE_STATES = frozenset({
     FlowState.LISTENING,
     FlowState.PERMISSION,
     FlowState.QUESTION,
+    FlowState.OBSERVING,
 })
 
 # Transition table: (current_state, event) -> next_state
@@ -38,6 +40,14 @@ _TRANSITIONS: dict[tuple[FlowState, str], FlowState] = {
     (FlowState.SPEAKING, "speaking_done"): FlowState.IDLE,
     (FlowState.IDLE, "keyboard_focus"): FlowState.TYPING,
     (FlowState.TYPING, "keyboard_submit"): FlowState.SENDING,
+    (FlowState.IDLE, "attach_session"): FlowState.OBSERVING,
+    (FlowState.SENDING, "bridge_sent"): FlowState.OBSERVING,
+    (FlowState.LISTENING, "bridge_sent"): FlowState.OBSERVING,
+    (FlowState.OBSERVING, "speech_start"): FlowState.LISTENING,
+    (FlowState.OBSERVING, "keyboard_focus"): FlowState.TYPING,
+    (FlowState.OBSERVING, "response_ready"): FlowState.SPEAKING,
+    (FlowState.OBSERVING, "permission_request"): FlowState.PERMISSION,
+    (FlowState.OBSERVING, "question"): FlowState.QUESTION,
 }
 
 
@@ -103,6 +113,14 @@ class StateMachine:
     def on_keyboard_submit(self) -> None:
         """User submitted keyboard input."""
         self._transition("keyboard_submit")
+
+    def on_attach_session(self) -> None:
+        """Attached to a running bridge session."""
+        self._transition("attach_session")
+
+    def on_bridge_sent(self) -> None:
+        """Input sent to bridge — return to observing."""
+        self._transition("bridge_sent")
 
     def on_speaking_done(self) -> None:
         """Finished speaking the response."""

@@ -14,6 +14,7 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "claude-agent-sdk>=0.1.39",
     "textual>=8.0.0",
+    "websockets>=12.0",
 ]
 
 [project.optional-dependencies]
@@ -24,6 +25,7 @@ dev = [
 
 [project.scripts]
 flow = "flow.main:cli"
+flow-bridge = "flow.bridge:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -144,13 +144,41 @@ class FlowClaudeClient:
         * ``StreamEvent``    -> TEXT_DELTA (when delta type is ``text_delta``)
         * ``ResultMessage``  -> RESULT
         * anything else      -> UNKNOWN
+
+        Unknown SDK message types (e.g. ``rate_limit_event``) are silently
+        skipped to prevent the reader loop from crashing.
         """
         if self._sdk_client is None:
             raise RuntimeError("Client is not connected — call connect() first")
 
-        async for sdk_msg in self._sdk_client.receive_messages():
+        async for sdk_msg in self._receive_messages_safe():
             async for flow_msg in self._convert(sdk_msg):
                 yield flow_msg
+
+    async def _receive_messages_safe(self) -> AsyncIterator[object]:
+        """Wrap SDK receive_messages to catch parse errors on unknown types."""
+        if self._sdk_client is None:
+            return
+
+        import logging
+        logger = logging.getLogger(__name__)
+
+        # The SDK's receive_messages() generator can throw MessageParseError
+        # for unknown message types (e.g. rate_limit_event). We catch these
+        # and continue the loop instead of letting them kill the reader.
+        it = self._sdk_client.receive_messages().__aiter__()
+        while True:
+            try:
+                msg = await it.__anext__()
+                yield msg
+            except StopAsyncIteration:
+                break
+            except Exception as e:
+                # Log and skip unknown message types
+                if "Unknown message type" in str(e):
+                    logger.debug("Skipping unknown SDK message: %s", e)
+                    continue
+                raise
 
     async def interrupt(self) -> None:
         """Send an interrupt signal to Claude."""
