@@ -74,6 +74,8 @@ class MicCapture:
 
     async def read_chunk(self) -> bytes:
         """Return the next chunk of raw PCM bytes (blocks until available)."""
+        if self._stream is None:
+            raise RuntimeError("MicCapture is not started — call start() first")
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._queue.get)
 
@@ -112,6 +114,8 @@ class Speaker:
 
     async def play_chunk(self, pcm_data: bytes) -> None:
         """Write a chunk of raw PCM bytes to the speaker."""
+        if self._stream is None:
+            raise RuntimeError("Speaker is not started — call start() first")
         loop = asyncio.get_running_loop()
         array = np.frombuffer(pcm_data, dtype=np.int16)
         await loop.run_in_executor(None, self._stream.write, array)
