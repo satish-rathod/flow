@@ -19,15 +19,6 @@ from flow.claude_client import FlowMessage, FlowMessageType
 
 logger = logging.getLogger(__name__)
 
-# Debug logger (shared with app.py)
-import os as _os
-_debug_handler = logging.FileHandler(_os.path.expanduser("~/.flow-debug.log"), mode="a")
-_debug_handler.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d [%(name)s] %(message)s", datefmt="%H:%M:%S"))
-_dbg = logging.getLogger("flow.debug.ws")
-_dbg.setLevel(logging.DEBUG)
-_dbg.addHandler(_debug_handler)
-_dbg.propagate = False
-
 
 class FlowBridgeClient:
     """WebSocket client that connects to a FlowBridge server.
@@ -178,10 +169,20 @@ class FlowBridgeClient:
         elif text.endswith("\n"):
             text = text[:-1] + "\r"
 
-        _dbg.debug("WS send: text=%r (bytes=%s)", text[:60], text.encode("utf-8")[-5:].hex())
         msg = json.dumps({"type": "input", "text": text})
         await self._ws.send(msg)
-        _dbg.debug("WS send completed")
+
+    async def send_keys(self, keys: str) -> None:
+        """Send raw keystrokes to the bridge (no auto-appended Enter).
+
+        Used for interactive prompt responses where we control
+        the exact key sequence (e.g., arrow keys + Enter).
+        """
+        if self._ws is None:
+            raise RuntimeError("Client is not connected — call connect() first")
+
+        msg = json.dumps({"type": "keys", "text": keys})
+        await self._ws.send(msg)
 
     async def interrupt(self) -> None:
         """Send an interrupt signal (Ctrl+C) to the bridged process."""
