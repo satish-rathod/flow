@@ -67,6 +67,7 @@ class Flow:
     # -- State machine callback -----------------------------------------------
 
     def _on_transition(self, old: FlowState, new: FlowState) -> None:
+        print(f"  [state] {old.name} -> {new.name}")
         logger.debug("State: %s -> %s", old.name, new.name)
 
     # -- Public entry point ---------------------------------------------------
@@ -102,6 +103,8 @@ class Flow:
 
     def _handle_stt_event(self, event: STTEvent) -> None:
         """Handle a single STT event from the Sarvam stream."""
+        if event.event_type != STTEventType.UNKNOWN:
+            print(f"  [stt] {event.event_type.value}: {event.text!r}")
         if event.event_type == STTEventType.SPEECH_START:
             try:
                 self._sm.on_speech_start()
@@ -114,6 +117,11 @@ class Flow:
         elif event.event_type == STTEventType.TRANSCRIPT:
             self._transcript_buffer += event.text
 
+            # Sarvam sends transcript AFTER speech_end, so if we're
+            # already in SENDING state, flush the buffer now.
+            if self._sm.state == FlowState.SENDING:
+                self._flush_transcript()
+
         elif event.event_type == STTEventType.SPEECH_END:
             try:
                 self._sm.on_speech_end()
@@ -123,12 +131,18 @@ class Flow:
                 )
                 return
 
-            text = self._transcript_buffer.strip()
-            self._transcript_buffer = ""
+            # If transcript already arrived before speech_end, flush now.
+            # Otherwise transcript handler above will flush when it arrives.
+            if self._transcript_buffer.strip():
+                self._flush_transcript()
 
-            if text:
-                print(f"You: {text}")
-                self._stt_queue.put_nowait(text)
+    def _flush_transcript(self) -> None:
+        """Send accumulated transcript to the processing queue."""
+        text = self._transcript_buffer.strip()
+        self._transcript_buffer = ""
+        if text:
+            print(f"You: {text}")
+            self._stt_queue.put_nowait(text)
 
     async def _process_stt_queue(self) -> None:
         """Process transcripts from the STT event queue."""
@@ -208,6 +222,8 @@ class Flow:
     async def _process_claude_output(self) -> None:
         """Read messages from Claude Code and handle each type."""
         async for msg in self._bridge.read_messages():
+            if msg.msg_type != ClaudeMessageType.UNKNOWN:
+                print(f"  [claude] {msg.msg_type.value}: {(msg.text or '')[:80]!r}")
             async with self._state_lock:
                 if msg.msg_type == ClaudeMessageType.TEXT_DELTA:
                     self._response_buffer += msg.text or ""
@@ -285,6 +301,7 @@ class Flow:
 
     async def _speak(self, text: str) -> None:
         """Speak text via TTS, pausing the mic to prevent feedback."""
+        print(f"  [tts] Speaking: {text[:100]!r}")
         print(f"Flow: {text}")
 
         self._mic.pause()
