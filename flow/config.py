@@ -1,6 +1,10 @@
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from dotenv import load_dotenv
+
+# Flow's own .env file, regardless of working directory
+_FLOW_ENV = Path(__file__).resolve().parent.parent / ".env"
 
 
 @dataclass
@@ -25,7 +29,8 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        load_dotenv()
+        load_dotenv(_FLOW_ENV)
+        load_dotenv()  # also check cwd .env (lower priority)
         api_key = os.environ.get("SARVAM_API_KEY", "")
         stt_provider = os.environ.get("STT_PROVIDER", "sarvam")
         tts_provider = os.environ.get("TTS_PROVIDER", "sarvam")

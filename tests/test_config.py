@@ -51,7 +51,7 @@ class TestConfigFromEnv:
         monkeypatch.delenv("CLAUDE_MODEL", raising=False)
         monkeypatch.delenv("CLAUDE_PERMISSION_MODE", raising=False)
         # Prevent load_dotenv from re-injecting values from .env file
-        monkeypatch.setattr("flow.config.load_dotenv", lambda: None)
+        monkeypatch.setattr("flow.config.load_dotenv", lambda *a, **kw: None)
         config = Config.from_env()
         assert config.sarvam_api_key == ""
         assert config.stt_provider == "sarvam"
