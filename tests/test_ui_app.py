@@ -55,3 +55,13 @@ class TestFlowAppStructure:
             assert "m" in bindings
             assert "s" in bindings
             assert "e" in bindings
+
+    @pytest.mark.asyncio
+    async def test_session_events_initialized_empty(self):
+        async with FlowApp().run_test() as pilot:
+            assert pilot.app._session_events == []
+
+    @pytest.mark.asyncio
+    async def test_last_assistant_text_initialized_empty(self):
+        async with FlowApp().run_test() as pilot:
+            assert pilot.app._last_assistant_text == ""

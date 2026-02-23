@@ -106,3 +106,10 @@ class TestVoiceIndicator:
             assert vi._voice_state == "speaking"
             vi.set_state("idle")
             assert vi._voice_state == "idle"
+
+    @pytest.mark.asyncio
+    async def test_set_state_working(self):
+        async with _TestApp().run_test() as pilot:
+            vi = pilot.app.query_one("#vi", VoiceIndicator)
+            vi.set_state("working")
+            assert vi._voice_state == "working"
