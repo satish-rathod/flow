@@ -1,13 +1,13 @@
 """LLM-based session summary generator.
 
-After a Claude Code session completes, generates a short conversational
-summary of what happened using Anthropic Haiku.
+Unlike flow.summarizer (heuristic text cleaning for TTS), this module
+calls Anthropic Haiku to produce a conversational summary of an entire
+session's collected events.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 from anthropic import AsyncAnthropic
 
@@ -21,11 +21,21 @@ _SYSTEM_PROMPT = (
 
 _MODEL = "claude-haiku-4-5-20251001"
 _TIMEOUT = 10.0
+_MAX_INPUT_CHARS = 8000
+
+_client: AsyncAnthropic | None = None
+
+
+def _get_client() -> AsyncAnthropic:
+    global _client
+    if _client is None:
+        _client = AsyncAnthropic()
+    return _client
 
 
 async def generate_summary(
     events: list[str],
-    fallback: Optional[str] = None,
+    fallback: str | None = None,
 ) -> str:
     """Generate a conversational summary of session events.
 
@@ -46,9 +56,11 @@ async def generate_summary(
         return "Done."
 
     joined = "\n".join(events)
+    if len(joined) > _MAX_INPUT_CHARS:
+        joined = joined[:_MAX_INPUT_CHARS] + "\n[...truncated]"
 
     try:
-        client = AsyncAnthropic()
+        client = _get_client()
         response = await client.messages.create(
             model=_MODEL,
             max_tokens=200,
@@ -59,5 +71,5 @@ async def generate_summary(
         text = response.content[0].text.strip()
         return text if text else (fallback or "Done.")
     except Exception:
-        logger.warning("Session summary API call failed, using fallback")
+        logger.warning("Session summary API call failed, using fallback", exc_info=True)
         return fallback or "Done."
