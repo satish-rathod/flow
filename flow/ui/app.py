@@ -111,10 +111,11 @@ class FlowApp(App):
         # Permission flow — bridges async SDK callback with PermissionScreen
         self._permission_future: asyncio.Future[bool] | None = None
 
-        # Bridge output debounce — coalesces small fragments into larger chunks
-        self._bridge_flush_handle: asyncio.TimerHandle | None = None
-        self._BRIDGE_FLUSH_SECS: float = 0.5
         self._last_response_text: str = ""
+
+        # Session event collection for post-completion summary
+        self._session_events: list[str] = []
+        self._last_assistant_text: str = ""
 
         # Bridge prompt detection state
         self._bridge_prompt_type: str | None = None  # "permission", "question", or None
@@ -399,23 +400,10 @@ class FlowApp(App):
             if self._bridge_prompt_type is not None:
                 self._bridge_prompt_type = None
 
-            # Accumulate into buffer — flush via debounce timer
-            self._response_buffer += text + "\n"
-            if len(self._response_buffer) > 1000:
-                # Large buffer — flush immediately; cancel pending timer first
-                if self._bridge_flush_handle is not None:
-                    self._bridge_flush_handle.cancel()
-                    self._bridge_flush_handle = None
-                self._flush_bridge_buffer()
-            else:
-                # Reset debounce timer
-                if self._bridge_flush_handle is not None:
-                    self._bridge_flush_handle.cancel()
-                loop = asyncio.get_event_loop()
-                self._bridge_flush_handle = loop.call_later(
-                    self._BRIDGE_FLUSH_SECS,
-                    self._flush_bridge_buffer,
-                )
+            # Collect for session summary — don't display
+            self._session_events.append(text[:500])  # Cap individual events
+            # Show "Working..." indicator
+            self.query_one("#voice-indicator", VoiceIndicator).set_state("working")
 
         elif msg.msg_type == FlowMessageType.SYSTEM:
             if msg.session_id:
@@ -428,32 +416,9 @@ class FlowApp(App):
                 panel.add_response("Session continued", full_text="Session continued")
 
         elif msg.msg_type == FlowMessageType.RESULT:
-            # Session ended — flush buffer
-            text = self._response_buffer.strip()
+            # Session ended — generate summary from collected events
             self._response_buffer = ""
-            if text:
-                panel = self.query_one("#response-panel", ResponsePanel)
-                panel.add_response(
-                    text[:200] + ("..." if len(text) > 200 else ""),
-                    full_text=text,
-                )
-
-    def _flush_bridge_buffer(self) -> None:
-        """Flush accumulated bridge output to the ResponsePanel."""
-        self._bridge_flush_handle = None
-        buffered = self._response_buffer.strip()
-        self._response_buffer = ""
-        if not buffered:
-            return
-        # Deduplicate — skip if identical to last entry
-        if buffered == self._last_response_text:
-            return
-        self._last_response_text = buffered
-        panel = self.query_one("#response-panel", ResponsePanel)
-        panel.add_response(
-            buffered[:200] + ("..." if len(buffered) > 200 else ""),
-            full_text=buffered,
-        )
+            await self._show_session_summary()
 
     # -- STT event handling ----------------------------------------------------
 
@@ -590,7 +555,7 @@ class FlowApp(App):
                     _dbg.exception("Bridge send FAILED: %s", e)
                     return
                 self.query_one("#response-panel", ResponsePanel).add_response(
-                    f"> {text}", full_text=f"Sent: {text}",
+                    "Working...", full_text=f"Sent: {text}",
                 )
             try:
                 self._sm.on_bridge_sent()
@@ -602,6 +567,9 @@ class FlowApp(App):
             except Exception as e:
                 _dbg.exception("Claude SDK send FAILED: %s", e)
                 return
+            self.query_one("#response-panel", ResponsePanel).add_response(
+                "Working...", full_text=f"Sent: {text}",
+            )
             try:
                 self._sm.on_sent_to_claude()
             except ValueError as e:
@@ -610,7 +578,11 @@ class FlowApp(App):
     # -- Claude message handling -----------------------------------------------
 
     async def _handle_claude_message(self, msg: FlowMessage) -> None:
-        """Route incoming Claude messages to the appropriate handlers."""
+        """Route incoming Claude messages to the appropriate handlers.
+
+        Collects events silently for post-completion summary instead of
+        displaying real-time output. Shows "Working..." indicator.
+        """
         if msg.msg_type == FlowMessageType.TEXT_DELTA:
             self._response_buffer += msg.text or ""
 
@@ -618,31 +590,31 @@ class FlowApp(App):
             response_text = self._response_buffer.strip()
             self._response_buffer = ""
             if response_text:
+                self._last_assistant_text = response_text
+                # Collect for summary — don't display
                 summary = summarize(response_text)
-                panel = self.query_one("#response-panel", ResponsePanel)
-                panel.add_response(summary or response_text, full_text=response_text)
                 if summary:
-                    try:
-                        self._sm.on_response_ready()
-                    except ValueError:
-                        pass
-                    await self._speak(summary)
+                    self._session_events.append(summary)
 
         elif msg.msg_type == FlowMessageType.TOOL_USE:
-            self.query_one("#response-panel", ResponsePanel).add_response(
-                f"Using tool: {msg.tool_name}",
-                full_text=f"Tool: {msg.tool_name}\nInput: {msg.tool_input}",
-            )
+            # Collect tool usage — don't display
+            self._session_events.append(f"Used {msg.tool_name}")
+            # Show "Working..." if not already shown
+            self.query_one("#voice-indicator", VoiceIndicator).set_state("working")
 
         elif msg.msg_type == FlowMessageType.RESULT:
-            # Drain any remaining buffer (I4: only drain here, not in
-            # ASSISTANT_MESSAGE which already handles its own buffer)
+            # Drain remaining buffer
             response_text = self._response_buffer.strip()
             self._response_buffer = ""
             if response_text:
                 summary = summarize(response_text)
-                panel = self.query_one("#response-panel", ResponsePanel)
-                panel.add_response(summary or response_text, full_text=response_text)
+                if summary:
+                    self._session_events.append(summary)
+                self._last_assistant_text = response_text
+
+            # Generate and display post-completion summary
+            await self._show_session_summary()
+
             if msg.session_id:
                 self.query_one("#status-bar", FlowStatusBar).update_session(
                     msg.session_id,
@@ -655,6 +627,27 @@ class FlowApp(App):
                 self.query_one("#status-bar", FlowStatusBar).update_session(
                     msg.session_id,
                 )
+
+    async def _show_session_summary(self) -> None:
+        """Generate and display a post-completion session summary."""
+        from flow.session_summary import generate_summary
+
+        fallback = summarize(self._last_assistant_text) if self._last_assistant_text else None
+        summary = await generate_summary(self._session_events, fallback=fallback)
+
+        panel = self.query_one("#response-panel", ResponsePanel)
+        panel.add_response(summary, full_text="\n".join(self._session_events) or summary)
+
+        # Speak the summary
+        try:
+            self._sm.on_response_ready()
+        except ValueError:
+            pass
+        await self._speak(summary)
+
+        # Reset for next request
+        self._session_events = []
+        self._last_assistant_text = ""
 
     # -- SDK permission callback (C2) -----------------------------------------
 
@@ -802,9 +795,6 @@ class FlowApp(App):
         if self._speech_debounce_handle is not None:
             self._speech_debounce_handle.cancel()
             self._speech_debounce_handle = None
-        if self._bridge_flush_handle is not None:
-            self._bridge_flush_handle.cancel()
-            self._bridge_flush_handle = None
         if self._stt:
             self._stt.stop()
             self._stt = None

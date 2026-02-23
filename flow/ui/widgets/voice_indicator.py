@@ -12,6 +12,7 @@ class VoiceIndicator(Static):
         "speaking": "SPEAKING",
         "processing": "THINKING ...",
         "typing": "TYPING",
+        "working": "WORKING ...",
     }
 
     def __init__(self, **kwargs):
