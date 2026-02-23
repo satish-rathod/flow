@@ -24,7 +24,7 @@ from flow.config import Config
 from flow.providers.sarvam import SarvamSTTProvider, SarvamTTSProvider
 from flow.state_machine import FlowState, StateMachine
 from flow.stt import STTEvent, STTEventType
-from flow.session_summary import generate_summary
+from flow.session_summary import generate_summary  # noqa: F401 — used in _show_session_summary
 from flow.summarizer import summarize
 from flow.ui.widgets.response_panel import ResponsePanel
 from flow.ui.widgets.transcript_bar import TranscriptBar

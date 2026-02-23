@@ -1,15 +1,15 @@
 """LLM-based session summary generator.
 
 Unlike flow.summarizer (heuristic text cleaning for TTS), this module
-calls Anthropic Haiku to produce a conversational summary of an entire
-session's collected events.
+calls OpenAI GPT-4o-mini to produce a conversational summary of an
+entire session's collected events.
 """
 
 from __future__ import annotations
 
 import logging
 
-from anthropic import AsyncAnthropic
+from openai import AsyncOpenAI
 
 logger = logging.getLogger(__name__)
 
@@ -19,17 +19,17 @@ _SYSTEM_PROMPT = (
     "like telling a friend what you did. Do not use markdown or code blocks."
 )
 
-_MODEL = "claude-haiku-4-5-20251001"
+_MODEL = "gpt-4o-mini"
 _TIMEOUT = 10.0
 _MAX_INPUT_CHARS = 8000
 
-_client: AsyncAnthropic | None = None
+_client: AsyncOpenAI | None = None
 
 
-def _get_client() -> AsyncAnthropic:
+def _get_client() -> AsyncOpenAI:
     global _client
     if _client is None:
-        _client = AsyncAnthropic()
+        _client = AsyncOpenAI()
     return _client
 
 
@@ -61,14 +61,16 @@ async def generate_summary(
 
     try:
         client = _get_client()
-        response = await client.messages.create(
+        response = await client.chat.completions.create(
             model=_MODEL,
             max_tokens=200,
-            system=_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": joined}],
+            messages=[
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": joined},
+            ],
             timeout=_TIMEOUT,
         )
-        text = response.content[0].text.strip()
+        text = (response.choices[0].message.content or "").strip()
         return text if text else (fallback or "Done.")
     except Exception:
         logger.warning("Session summary API call failed, using fallback", exc_info=True)

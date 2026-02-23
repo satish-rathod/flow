@@ -15,7 +15,7 @@ dependencies = [
     "claude-agent-sdk>=0.1.39",
     "textual>=8.0.0",
     "websockets>=12.0",
-    "anthropic>=0.42.0",
+    "openai>=1.0.0",
 ]
 
 [project.optional-dependencies]
