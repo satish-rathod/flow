@@ -24,6 +24,7 @@ from flow.config import Config
 from flow.providers.sarvam import SarvamSTTProvider, SarvamTTSProvider
 from flow.state_machine import FlowState, StateMachine
 from flow.stt import STTEvent, STTEventType
+from flow.session_summary import generate_summary
 from flow.summarizer import summarize
 from flow.ui.widgets.response_panel import ResponsePanel
 from flow.ui.widgets.transcript_bar import TranscriptBar
@@ -110,8 +111,6 @@ class FlowApp(App):
 
         # Permission flow — bridges async SDK callback with PermissionScreen
         self._permission_future: asyncio.Future[bool] | None = None
-
-        self._last_response_text: str = ""
 
         # Session event collection for post-completion summary
         self._session_events: list[str] = []
@@ -418,7 +417,8 @@ class FlowApp(App):
         elif msg.msg_type == FlowMessageType.RESULT:
             # Session ended — generate summary from collected events
             self._response_buffer = ""
-            await self._show_session_summary()
+            if self._session_events or self._last_assistant_text:
+                await self._show_session_summary()
 
     # -- STT event handling ----------------------------------------------------
 
@@ -613,7 +613,8 @@ class FlowApp(App):
                 self._last_assistant_text = response_text
 
             # Generate and display post-completion summary
-            await self._show_session_summary()
+            if self._session_events or self._last_assistant_text:
+                await self._show_session_summary()
 
             if msg.session_id:
                 self.query_one("#status-bar", FlowStatusBar).update_session(
@@ -630,8 +631,6 @@ class FlowApp(App):
 
     async def _show_session_summary(self) -> None:
         """Generate and display a post-completion session summary."""
-        from flow.session_summary import generate_summary
-
         fallback = summarize(self._last_assistant_text) if self._last_assistant_text else None
         summary = await generate_summary(self._session_events, fallback=fallback)
 
@@ -791,6 +790,9 @@ class FlowApp(App):
         only self._bridge_client (the active connection). The bridge
         config is needed for reconnection in _start_session.
         """
+        # Reset session event buffers
+        self._session_events = []
+        self._last_assistant_text = ""
         # Cancel pending speech debounce timer
         if self._speech_debounce_handle is not None:
             self._speech_debounce_handle.cancel()
