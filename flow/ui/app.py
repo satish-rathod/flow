@@ -116,6 +116,11 @@ class FlowApp(App):
         self._session_events: list[str] = []
         self._last_assistant_text: str = ""
 
+        # Bridge response timeout — detects "response complete" in bridge mode
+        # since simple text replies only produce TEXT_DELTA, never RESULT.
+        self._bridge_response_handle: asyncio.TimerHandle | None = None
+        self._BRIDGE_RESPONSE_SECS: float = 2.0
+
         # Bridge prompt detection state
         self._bridge_prompt_type: str | None = None  # "permission", "question", or None
 
@@ -184,6 +189,8 @@ class FlowApp(App):
             self._speaker = None
 
         # Providers — require audio + API key
+        _dbg.debug("Config check: sarvam_api_key=%s, mic=%s, speaker=%s",
+                    bool(config.sarvam_api_key), bool(self._mic), bool(self._speaker))
         if self._mic and config.sarvam_api_key:
             try:
                 self._stt = SarvamSTTProvider(config, self._mic)
@@ -404,6 +411,15 @@ class FlowApp(App):
             # Show "Working..." indicator
             self.query_one("#voice-indicator", VoiceIndicator).set_state("working")
 
+            # Reset bridge response timeout — after 2s of silence, trigger summary
+            if self._bridge_response_handle is not None:
+                self._bridge_response_handle.cancel()
+            loop = asyncio.get_event_loop()
+            self._bridge_response_handle = loop.call_later(
+                self._BRIDGE_RESPONSE_SECS,
+                self._bridge_response_timeout_fired,
+            )
+
         elif msg.msg_type == FlowMessageType.SYSTEM:
             if msg.session_id:
                 self.query_one("#status-bar", FlowStatusBar).update_session(
@@ -415,6 +431,10 @@ class FlowApp(App):
                 panel.add_response("Session continued", full_text="Session continued")
 
         elif msg.msg_type == FlowMessageType.RESULT:
+            # Cancel pending response timeout — RESULT handles summary directly
+            if self._bridge_response_handle is not None:
+                self._bridge_response_handle.cancel()
+                self._bridge_response_handle = None
             # Session ended — generate summary from collected events
             self._response_buffer = ""
             if self._session_events or self._last_assistant_text:
@@ -648,6 +668,17 @@ class FlowApp(App):
         self._session_events = []
         self._last_assistant_text = ""
 
+    def _bridge_response_timeout_fired(self) -> None:
+        """Bridge response timeout — no new output for 2s, trigger summary.
+
+        Bridge mode doesn't send RESULT for simple text responses (only
+        TEXT_DELTA).  This timeout detects when Claude has finished
+        responding and triggers the post-completion summary.
+        """
+        self._bridge_response_handle = None
+        if self._session_events or self._last_assistant_text:
+            asyncio.ensure_future(self._show_session_summary())
+
     # -- SDK permission callback (C2) -----------------------------------------
 
     async def _handle_tool_permission(
@@ -793,6 +824,10 @@ class FlowApp(App):
         # Reset session event buffers
         self._session_events = []
         self._last_assistant_text = ""
+        # Cancel pending bridge response timeout
+        if self._bridge_response_handle is not None:
+            self._bridge_response_handle.cancel()
+            self._bridge_response_handle = None
         # Cancel pending speech debounce timer
         if self._speech_debounce_handle is not None:
             self._speech_debounce_handle.cancel()
