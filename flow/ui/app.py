@@ -24,7 +24,8 @@ from flow.config import Config
 from flow.providers.sarvam import SarvamSTTProvider, SarvamTTSProvider
 from flow.state_machine import FlowState, StateMachine
 from flow.stt import STTEvent, STTEventType
-from flow.session_summary import generate_summary  # noqa: F401 — used in _show_session_summary
+from flow.hook_server import HookServer, HookEvent
+from flow.session_summary import generate_summary, generate_response_summary
 from flow.summarizer import summarize
 from flow.ui.widgets.response_panel import ResponsePanel
 from flow.ui.widgets.transcript_bar import TranscriptBar
@@ -33,8 +34,9 @@ from flow.ui.widgets.status_bar import FlowStatusBar
 from flow.ui.widgets.audio_meter import AudioMeter
 from flow.ui.widgets.voice_indicator import VoiceIndicator
 from flow.ui.screens.permission import PermissionScreen
+from flow.ui.screens.question import QuestionScreen
 from flow.ui.screens.session_picker import SessionPicker
-from flow.voice_intent import parse_yes_no, _ORDINALS, _ORDINAL_RE, _NUMBER_RE
+from flow.voice_intent import parse_yes_no, parse_option_choice, _ORDINALS, _ORDINAL_RE, _NUMBER_RE
 
 from claude_agent_sdk.types import (
     PermissionResult,
@@ -111,6 +113,18 @@ class FlowApp(App):
 
         # Permission flow — bridges async SDK callback with PermissionScreen
         self._permission_future: asyncio.Future[bool] | None = None
+
+        # Question/option flow — bridges voice option selection with QuestionScreen
+        self._question_future: asyncio.Future[str] | None = None
+        self._question_options: list[dict] | None = None
+
+        # Hook server for real-time tool narration
+        self._hook_server: HookServer | None = None
+
+        # TTS barge-in support
+        self._tts_playing: bool = False
+        self._bargein_handle: asyncio.TimerHandle | None = None
+        self._BARGEIN_DEBOUNCE_SECS: float = 0.3
 
         # Session event collection for post-completion summary
         self._session_events: list[str] = []
@@ -207,6 +221,15 @@ class FlowApp(App):
                 logger.warning("TTS provider init failed")
                 _dbg.debug("TTS init failed: %s", e)
                 self._tts = None
+
+        # Start hook server for real-time tool narration
+        try:
+            self._hook_server = HookServer(on_event=self._on_hook_event)
+            await self._hook_server.start()
+            _dbg.debug("Hook server started")
+        except Exception as e:
+            _dbg.debug("Hook server start failed: %s", e)
+            self._hook_server = None
 
         # Client — either bridge mode or SDK mode
         if self._bridge:
@@ -462,6 +485,17 @@ class FlowApp(App):
         flushed and sent.
         """
         if event.event_type == STTEventType.SPEECH_START:
+            # Barge-in: if TTS is playing, start debounce timer to cut it
+            if self._tts_playing:
+                if self._bargein_handle:
+                    self._bargein_handle.cancel()
+                loop = asyncio.get_event_loop()
+                self._bargein_handle = loop.call_later(
+                    self._BARGEIN_DEBOUNCE_SECS,
+                    lambda: asyncio.create_task(self._execute_bargein()),
+                )
+                return
+
             # If debounce timer is running, speech is continuing after
             # a brief pause — cancel the timer and keep accumulating.
             if self._speech_debounce_handle is not None:
@@ -483,12 +517,49 @@ class FlowApp(App):
             self.query_one("#transcript-bar", TranscriptBar).update_transcript(
                 self._transcript_buffer
             )
+
+            # Route voice input to permission dialog if in PERMISSION state
+            if self._sm.state == FlowState.PERMISSION and self._permission_future:
+                decision = parse_yes_no(self._transcript_buffer)
+                if decision is not None:
+                    self._transcript_buffer = ""
+                    self.query_one("#transcript-bar", TranscriptBar).clear_transcript()
+                    if not self._permission_future.done():
+                        self._permission_future.set_result(decision)
+                    try:
+                        self.pop_screen()
+                    except Exception:
+                        pass
+                    return
+
+            # Route voice input to question dialog if in QUESTION state
+            if (
+                self._sm.state == FlowState.QUESTION
+                and self._question_future
+                and self._question_options
+            ):
+                choice = parse_option_choice(self._transcript_buffer, self._question_options)
+                if choice is not None:
+                    self._transcript_buffer = ""
+                    self.query_one("#transcript-bar", TranscriptBar).clear_transcript()
+                    if not self._question_future.done():
+                        self._question_future.set_result(choice)
+                    try:
+                        self.pop_screen()
+                    except Exception:
+                        pass
+                    return
+
             # Sarvam may send transcript after debounce fired (state
             # already SENDING) — flush the late arrival immediately.
             if self._sm.state == FlowState.SENDING:
                 self._flush_transcript()
 
         elif event.event_type == STTEventType.SPEECH_END:
+            # Cancel any pending barge-in
+            if self._bargein_handle:
+                self._bargein_handle.cancel()
+                self._bargein_handle = None
             # Don't transition immediately — start debounce timer.
             # This lets brief pauses accumulate into one message.
             if self._speech_debounce_handle is not None:
@@ -611,10 +682,8 @@ class FlowApp(App):
             self._response_buffer = ""
             if response_text:
                 self._last_assistant_text = response_text
-                # Collect for summary — don't display
-                summary = summarize(response_text)
-                if summary:
-                    self._session_events.append(summary)
+                # Store raw text for better LLM summaries (no heuristic pre-filtering)
+                self._session_events.append(response_text[:2000])
 
         elif msg.msg_type == FlowMessageType.TOOL_USE:
             # Collect tool usage — don't display
@@ -627,9 +696,7 @@ class FlowApp(App):
             response_text = self._response_buffer.strip()
             self._response_buffer = ""
             if response_text:
-                summary = summarize(response_text)
-                if summary:
-                    self._session_events.append(summary)
+                self._session_events.append(response_text[:2000])
                 self._last_assistant_text = response_text
 
             # Generate and display post-completion summary
@@ -652,7 +719,11 @@ class FlowApp(App):
     async def _show_session_summary(self) -> None:
         """Generate and display a post-completion session summary."""
         fallback = summarize(self._last_assistant_text) if self._last_assistant_text else None
-        summary = await generate_summary(self._session_events, fallback=fallback)
+        # Tier 2: LLM summary of the most recent response for natural TTS
+        summary = await generate_response_summary(
+            self._last_assistant_text,
+            fallback=fallback or "Done.",
+        )
 
         panel = self.query_one("#response-panel", ResponsePanel)
         panel.add_response(summary, full_text="\n".join(self._session_events) or summary)
@@ -701,6 +772,11 @@ class FlowApp(App):
         future: asyncio.Future[bool] = asyncio.get_event_loop().create_future()
         self._permission_future = future
 
+        # Announce permission request via TTS
+        asyncio.create_task(
+            self._speak_without_state_change(f"Claude wants to use {tool_name}. Say yes or no.")
+        )
+
         def _on_screen_dismissed(approved: bool) -> None:
             if not future.done():
                 future.set_result(approved)
@@ -725,7 +801,7 @@ class FlowApp(App):
     # -- TTS -------------------------------------------------------------------
 
     async def _speak(self, text: str) -> None:
-        """Speak text via TTS, pausing mic to prevent feedback."""
+        """Speak text via TTS with barge-in support (mic stays open)."""
         if self._tts is None or self._muted:
             # No TTS available or muted — skip speaking, but still transition
             if self._sm.state == FlowState.SPEAKING:
@@ -733,18 +809,61 @@ class FlowApp(App):
             return
 
         self.query_one("#voice-indicator", VoiceIndicator).set_state("speaking")
-        if self._mic:
-            self._mic.pause()
+        self._tts_playing = True
         try:
             await self._tts.speak(text)
+        except Exception as e:
+            _dbg.debug("TTS failed: %s", e)
         finally:
-            await asyncio.sleep(self._config.feedback_delay_ms / 1000.0)
-            if self._mic:
-                self._mic.resume()
+            self._tts_playing = False
 
         if self._sm.state == FlowState.SPEAKING:
             self._sm.on_speaking_done()
         self.query_one("#voice-indicator", VoiceIndicator).set_state("idle")
+
+    async def _speak_without_state_change(self, text: str) -> None:
+        """Speak text without changing state machine (for announcements during dialogs)."""
+        if not self._tts or self._muted:
+            return
+        self._tts_playing = True
+        try:
+            await self._tts.speak(text)
+        except Exception as e:
+            _dbg.debug("TTS announcement failed: %s", e)
+        finally:
+            self._tts_playing = False
+
+    async def _execute_bargein(self) -> None:
+        """Cut TTS playback when user interrupts."""
+        _dbg.debug("Barge-in: cutting TTS playback")
+        self._bargein_handle = None
+        if self._tts:
+            await self._tts.stop()
+        self._tts_playing = False
+
+    # -- Hook event handling ---------------------------------------------------
+
+    def _on_hook_event(self, event: HookEvent) -> None:
+        """Handle incoming hook events for TTS narration (Tier 1 instant feedback)."""
+        if event.event == "pre_tool_use":
+            tool = event.tool
+            filename = _os.path.basename(event.file) if event.file else None
+            if tool in ("Edit", "Write") and filename:
+                self.call_later(self._speak_tool_action, f"Editing {filename}")
+            elif tool == "Read" and filename:
+                self.call_later(self._speak_tool_action, f"Reading {filename}")
+            elif tool == "Bash":
+                self.call_later(self._speak_tool_action, "Running command")
+        elif event.event == "post_tool_use":
+            tool = event.tool
+            filename = _os.path.basename(event.file) if event.file else None
+            if tool in ("Edit", "Write") and filename:
+                self._session_events.append(f"Edited {filename}")
+
+    def _speak_tool_action(self, text: str) -> None:
+        """Speak a short tool action (Tier 1 instant feedback)."""
+        if self._sm.state in (FlowState.PROCESSING, FlowState.IDLE):
+            asyncio.create_task(self._speak_without_state_change(text))
 
     # -- Keyboard input --------------------------------------------------------
 
@@ -824,6 +943,14 @@ class FlowApp(App):
         # Reset session event buffers
         self._session_events = []
         self._last_assistant_text = ""
+        # Stop hook server
+        if self._hook_server:
+            await self._hook_server.stop()
+            self._hook_server = None
+        # Cancel pending barge-in timer
+        if self._bargein_handle is not None:
+            self._bargein_handle.cancel()
+            self._bargein_handle = None
         # Cancel pending bridge response timeout
         if self._bridge_response_handle is not None:
             self._bridge_response_handle.cancel()
