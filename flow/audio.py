@@ -119,6 +119,11 @@ class Speaker:
             self._stream.close()
             self._stream = None
 
+    def clear(self) -> None:
+        """Stop playback immediately and clear any buffered audio."""
+        if self._stream and self._stream.active:
+            self._stream.abort()
+
     # -- async writer -----------------------------------------------------
 
     async def play_chunk(self, pcm_data: bytes) -> None:

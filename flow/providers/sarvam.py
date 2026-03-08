@@ -87,11 +87,15 @@ class SarvamTTSProvider:
     def __init__(self, config: Config, speaker: Speaker) -> None:
         self._config = config
         self._speaker = speaker
+        self._cancelled = False
+        self._ws = None
 
     async def speak(self, text: str) -> None:
         """Convert *text* to speech via Sarvam streaming TTS and play it."""
         if not text or not text.strip():
             return
+
+        self._cancelled = False
 
         client = AsyncSarvamAI(
             api_subscription_key=self._config.sarvam_api_key,
@@ -101,22 +105,35 @@ class SarvamTTSProvider:
             model=self._config.tts_model,
             send_completion_event=True,
         ) as ws:
-            await ws.configure(
-                target_language_code=self._config.language_code,
-                speaker=self._config.tts_speaker,
-                output_audio_codec=self._config.tts_codec,
-            )
-            await ws.convert(text)
-            await ws.flush()
+            self._ws = ws
+            try:
+                await ws.configure(
+                    target_language_code=self._config.language_code,
+                    speaker=self._config.tts_speaker,
+                    output_audio_codec=self._config.tts_codec,
+                )
+                await ws.convert(text)
+                await ws.flush()
 
-            async for message in ws:
-                if isinstance(message, AudioOutput):
-                    pcm_data = base64.b64decode(message.data.audio)
-                    await self._speaker.play_chunk(pcm_data)
-                elif isinstance(message, EventResponse):
-                    if message.data.event_type == "final":
+                async for message in ws:
+                    if self._cancelled:
                         break
+                    if isinstance(message, AudioOutput):
+                        pcm_data = base64.b64decode(message.data.audio)
+                        await self._speaker.play_chunk(pcm_data)
+                    elif isinstance(message, EventResponse):
+                        if message.data.event_type == "final":
+                            break
+            finally:
+                self._ws = None
 
     async def stop(self) -> None:
-        """Stop TTS playback (no-op for now; future: cancel in-flight TTS)."""
-        pass
+        """Cancel ongoing TTS playback."""
+        self._cancelled = True
+        self._speaker.clear()
+        if self._ws:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
