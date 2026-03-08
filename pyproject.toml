@@ -26,7 +26,6 @@ dev = [
 
 [project.scripts]
 flow = "flow.main:cli"
-flow-bridge = "flow.bridge:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -18,8 +18,6 @@ from textual.widgets import Footer, Header
 
 from flow.audio import MicCapture, Speaker
 from flow.claude_client import FlowClaudeClient, FlowMessage, FlowMessageType
-from flow.ws_client import FlowBridgeClient
-from flow.discovery import RunningBridge
 from flow.config import Config
 from flow.providers.sarvam import SarvamSTTProvider, SarvamTTSProvider
 from flow.state_machine import FlowState, StateMachine
@@ -36,7 +34,7 @@ from flow.ui.widgets.voice_indicator import VoiceIndicator
 from flow.ui.screens.permission import PermissionScreen
 from flow.ui.screens.question import QuestionScreen
 from flow.ui.screens.session_picker import SessionPicker
-from flow.voice_intent import parse_yes_no, parse_option_choice, _ORDINALS, _ORDINAL_RE, _NUMBER_RE
+from flow.voice_intent import parse_yes_no, parse_option_choice
 
 from claude_agent_sdk.types import (
     PermissionResult,
@@ -82,7 +80,6 @@ class FlowApp(App):
         resume_session: str | None = None,
         continue_session: bool = False,
         show_session_picker: bool = False,
-        bridge: RunningBridge | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -90,8 +87,6 @@ class FlowApp(App):
         self._resume_session = resume_session
         self._continue_session = continue_session
         self._show_session_picker = show_session_picker
-        self._bridge: RunningBridge | None = bridge
-        self._bridge_client: FlowBridgeClient | None = None
 
         # Core components (initialized in _start_session)
         self._sm = StateMachine(on_transition=self._on_state_transition)
@@ -130,13 +125,6 @@ class FlowApp(App):
         self._session_events: list[str] = []
         self._last_assistant_text: str = ""
 
-        # Bridge response timeout — detects "response complete" in bridge mode
-        # since simple text replies only produce TEXT_DELTA, never RESULT.
-        self._bridge_response_handle: asyncio.TimerHandle | None = None
-        self._BRIDGE_RESPONSE_SECS: float = 2.0
-
-        # Bridge prompt detection state
-        self._bridge_prompt_type: str | None = None  # "permission", "question", or None
 
     # -- Compose ---------------------------------------------------------------
 
@@ -164,13 +152,8 @@ class FlowApp(App):
 
     def _on_session_selected(self, result: tuple) -> None:
         """Handle session picker result."""
-        session_id, continue_flag, bridge_info = result
-        if bridge_info == "new_bridge":
-            # User wants to start a new bridge — for now treat as new session
-            pass
-        elif isinstance(bridge_info, RunningBridge):
-            self._bridge = bridge_info
-        elif session_id:
+        session_id, continue_flag, _bridge_info = result
+        if session_id:
             self._resume_session = session_id
         elif continue_flag:
             self._continue_session = True
@@ -183,7 +166,7 @@ class FlowApp(App):
         rather than propagated, so the TUI remains usable (e.g. in test
         environments without audio hardware).
         """
-        _dbg.debug("_start_session() called, bridge=%s", self._bridge)
+        _dbg.debug("_start_session() called")
         # Clean up any existing session resources (I6)
         await self._cleanup_session()
 
@@ -231,38 +214,22 @@ class FlowApp(App):
             _dbg.debug("Hook server start failed: %s", e)
             self._hook_server = None
 
-        # Client — either bridge mode or SDK mode
-        if self._bridge:
-            _dbg.debug("Bridge mode: connecting to %s", self._bridge.ws_url)
-            try:
-                self._bridge_client = FlowBridgeClient(self._bridge.ws_url)
-                await self._bridge_client.connect()
-                _dbg.debug("Bridge client connected OK")
-                try:
-                    self._sm.on_attach_session()
-                    _dbg.debug("State machine: attach_session -> %s", self._sm.state)
-                except ValueError as e:
-                    _dbg.debug("attach_session failed: %s (state=%s)", e, self._sm.state)
-            except Exception as e:
-                logger.warning("Bridge client connection failed")
-                _dbg.debug("Bridge connect failed: %s", e)
-                self._bridge_client = None
-        else:
-            _dbg.debug("SDK mode: creating Claude client")
-            try:
-                self._claude = FlowClaudeClient(
-                    resume_session=self._resume_session,
-                    continue_session=self._continue_session,
-                    model=config.claude_model,
-                    permission_mode=config.claude_permission_mode,
-                    can_use_tool=self._handle_tool_permission,
-                )
-                await self._claude.connect()
-                _dbg.debug("Claude client connected OK")
-            except Exception as e:
-                logger.warning("Claude client connection failed")
-                _dbg.debug("Claude connect failed: %s", e)
-                self._claude = None
+        # Claude SDK client
+        _dbg.debug("SDK mode: creating Claude client")
+        try:
+            self._claude = FlowClaudeClient(
+                resume_session=self._resume_session,
+                continue_session=self._continue_session,
+                model=config.claude_model,
+                permission_mode=config.claude_permission_mode,
+                can_use_tool=self._handle_tool_permission,
+            )
+            await self._claude.connect()
+            _dbg.debug("Claude client connected OK")
+        except Exception as e:
+            logger.warning("Claude client connection failed")
+            _dbg.debug("Claude connect failed: %s", e)
+            self._claude = None
 
         # Start background workers (only if subsystems are available)
         if self._stt:
@@ -271,9 +238,6 @@ class FlowApp(App):
         if self._claude:
             self._run_claude_reader()
             _dbg.debug("Claude reader worker started")
-        if self._bridge_client:
-            self._run_bridge_reader()
-            _dbg.debug("Bridge reader worker started")
 
     # -- Background workers ----------------------------------------------------
 
@@ -297,171 +261,6 @@ class FlowApp(App):
                 await self._handle_claude_message(msg)
         except Exception:
             logger.exception("Claude reader error")
-
-    @work(thread=False, exclusive=True, group="bridge")
-    async def _run_bridge_reader(self) -> None:
-        """Read bridge messages in background.
-
-        Bridge mode receives raw terminal output (ANSI escape sequences),
-        not structured SDK messages. We strip ANSI codes and display
-        meaningful text chunks in the response panel.
-        """
-        if self._bridge_client is None:
-            return
-        try:
-            async for msg in self._bridge_client.read_messages():
-                await self._handle_bridge_message(msg)
-        except Exception:
-            logger.exception("Bridge reader error")
-
-    # Comprehensive ANSI escape sequence pattern
-    _ANSI_RE = __import__("re").compile(
-        r"\x1b"
-        r"(?:"
-        r"\[[^@-~]*[@-~]"        # CSI: ESC [ (params) final_byte
-        r"|\][^\x07]*\x07"       # OSC: ESC ] ... BEL
-        r"|\][^\x1b]*\x1b\\"     # OSC: ESC ] ... ST
-        r"|[()][0-9A-Za-z]"      # Charset: ESC ( or ) designator
-        r"|[a-zA-Z]"             # Two-char: ESC letter
-        r"|[=>]"                 # Keypad modes
-        r")"
-    )
-
-    # TUI noise patterns to filter out
-    _NOISE_RE = __import__("re").compile(
-        r"^[\s─━│┌┐└┘├┤┬┴┼╭╮╰╯═║✻✳✶✢✦✧·•◆◇▶▷△▽○●\|]*$"  # box/spinner chars only
-    )
-
-    # Bridge prompt detection patterns (applied to ANSI-stripped text)
-    _BRIDGE_PERMISSION_RE = __import__("re").compile(
-        r"\u276f\s*(Yes|Allow)", __import__("re").IGNORECASE,
-    )
-    _BRIDGE_OPTION_RE = __import__("re").compile(
-        r"\u276f\s*\S+",  # ❯ followed by option text
-    )
-
-    async def _handle_bridge_message(self, msg: FlowMessage) -> None:
-        """Handle messages from bridge mode (raw terminal output).
-
-        Strips ANSI escape sequences and filters out TUI chrome (spinners,
-        dividers, cursor positioning, status bar) to show only meaningful
-        Claude responses.
-        """
-        if msg.msg_type == FlowMessageType.TEXT_DELTA:
-            raw = msg.text or ""
-            if not raw.strip():
-                return
-
-            # Strip ALL ANSI escape sequences
-            clean = self._ANSI_RE.sub("", raw)
-            clean = clean.replace("\r", "")
-
-            # Extract meaningful lines, filtering out TUI noise
-            lines = clean.split("\n")
-            meaningful = []
-            for line in lines:
-                s = line.strip()
-                if not s:
-                    continue
-                # Strip leading box-drawing characters
-                s = s.lstrip("\u2502\u251c\u2524\u250c\u2510\u2514\u2518\u2500\u2501\u2550\u2551|")
-                s = s.strip()
-                # Skip TUI chrome
-                if self._NOISE_RE.match(s):
-                    continue
-                if len(s) <= 2:
-                    continue  # Single chars (cursor artifacts)
-                # Skip known status/UI text
-                if any(noise in s for noise in (
-                    "ctrl+g to edit",
-                    "esc to interrupt",
-                    "? for shortcuts",
-                    "MCP server needs auth",
-                    "for shortcuts",
-                    "Tempering",
-                    "Thinking",
-                    "Running",
-                    "Writing",
-                    "Reading",
-                    "Searching",
-                    "Compiling",
-                    "Installing",
-                )):
-                    continue
-                meaningful.append(s)
-
-            if not meaningful:
-                return
-
-            text = "\n".join(meaningful)
-
-            # Detect interactive prompts and show styled indicators
-            if self._BRIDGE_PERMISSION_RE.search(text):
-                if self._bridge_prompt_type != "permission":
-                    self._bridge_prompt_type = "permission"
-                    panel = self.query_one("#response-panel", ResponsePanel)
-                    panel.add_response(
-                        "Permission requested \u2014 say 'yes' or 'no'",
-                        full_text=text,
-                    )
-                return  # Suppress raw prompt text
-
-            if self._BRIDGE_OPTION_RE.search(text) and any(
-                c.isdigit() for c in text
-            ):
-                if self._bridge_prompt_type != "question":
-                    self._bridge_prompt_type = "question"
-                    # Extract option lines for display
-                    option_lines = [
-                        l for l in meaningful if any(c.isdigit() for c in l)
-                    ]
-                    display = "Choose an option \u2014 say 'first', 'second', or a number"
-                    if option_lines:
-                        display += "\n" + "\n".join(
-                            f"  {l.replace(chr(0x276f), '>').strip()}"
-                            for l in option_lines[:10]
-                        )
-                    panel = self.query_one("#response-panel", ResponsePanel)
-                    panel.add_response(display, full_text=text)
-                return  # Suppress raw prompt text
-
-            # Clear prompt state when normal text arrives
-            if self._bridge_prompt_type is not None:
-                self._bridge_prompt_type = None
-
-            # Collect for session summary — don't display
-            self._session_events.append(text[:500])  # Cap individual events
-            # Show "Working..." indicator
-            self.query_one("#voice-indicator", VoiceIndicator).set_state("working")
-
-            # Reset bridge response timeout — after 2s of silence, trigger summary
-            if self._bridge_response_handle is not None:
-                self._bridge_response_handle.cancel()
-            loop = asyncio.get_event_loop()
-            self._bridge_response_handle = loop.call_later(
-                self._BRIDGE_RESPONSE_SECS,
-                self._bridge_response_timeout_fired,
-            )
-
-        elif msg.msg_type == FlowMessageType.SYSTEM:
-            if msg.session_id:
-                self.query_one("#status-bar", FlowStatusBar).update_session(
-                    msg.session_id,
-                )
-            # Session successor — notify user
-            if msg.text == "session_successor":
-                panel = self.query_one("#response-panel", ResponsePanel)
-                panel.add_response("Session continued", full_text="Session continued")
-
-        elif msg.msg_type == FlowMessageType.RESULT:
-            # Cancel pending response timeout — RESULT handles summary directly
-            if self._bridge_response_handle is not None:
-                self._bridge_response_handle.cancel()
-                self._bridge_response_handle = None
-            # Session ended — generate summary from collected events
-            self._response_buffer = ""
-            if self._session_events or self._last_assistant_text:
-                await self._show_session_summary()
 
     # -- STT event handling ----------------------------------------------------
 
@@ -585,74 +384,14 @@ class FlowApp(App):
         """Send accumulated transcript to Claude."""
         text = self._transcript_buffer.strip()
         self._transcript_buffer = ""
-        if text and (self._claude or self._bridge_client):
+        if text and self._claude:
             self.query_one("#transcript-bar", TranscriptBar).clear_transcript()
             self.query_one("#voice-indicator", VoiceIndicator).set_state("processing")
             self._send_task = asyncio.create_task(self._send_to_claude(text))
 
-    def _parse_bridge_command(self, text: str) -> Optional[str]:
-        """Parse voice input as a bridge interactive command.
-
-        Short phrases (<=3 words) matching yes/no or ordinal/number
-        patterns are converted to pty keystrokes.  Longer text is
-        sent as normal input.
-
-        Returns keystroke string to send, or None for normal input.
-        """
-        words = text.split()
-        if len(words) > 3:
-            return None  # Too long for a command
-
-        # Yes/No → "y" or "n" (permission prompts)
-        intent = parse_yes_no(text)
-        if intent is not None:
-            return "y" if intent else "n"
-
-        # Ordinals → arrow key navigation + Enter (option selection)
-        text_lower = text.lower()
-        ordinal_match = _ORDINAL_RE.search(text_lower)
-        if ordinal_match:
-            index = _ORDINALS[ordinal_match.group(0).lower()]
-            # index is 1-based; need (index-1) Down arrows + Enter
-            return "\x1b[B" * (index - 1) + "\r"
-
-        # Bare numbers → same as ordinals
-        number_match = _NUMBER_RE.search(text)
-        if number_match:
-            index = int(number_match.group(1))
-            if 1 <= index <= 10:
-                return "\x1b[B" * (index - 1) + "\r"
-
-        return None
-
     async def _send_to_claude(self, text: str) -> None:
         """Send text to Claude and transition state."""
-        if self._bridge_client:
-            # Bridge mode: check for short interactive commands first
-            command = self._parse_bridge_command(text)
-            if command:
-                try:
-                    await self._bridge_client.send_keys(command)
-                except Exception as e:
-                    _dbg.exception("Bridge send_keys FAILED: %s", e)
-                    return
-                self.query_one("#response-panel", ResponsePanel).add_response(
-                    f"\u2192 {text}", full_text=f"Voice command: {text}",
-                )
-            else:
-                try:
-                    await self._bridge_client.send(text)
-                except Exception as e:
-                    _dbg.exception("Bridge send FAILED: %s", e)
-                    return
-                self.query_one("#response-panel", ResponsePanel).add_response(
-                    "Working...", full_text=f"Sent: {text}",
-                )
-            try:
-                self._sm.on_bridge_sent()
-            except ValueError as e:
-                _dbg.debug("bridge_sent REJECTED: %s (state=%s)", e, self._sm.state)
-        elif self._claude:
+        if self._claude:
             try:
                 await self._claude.send(text)
             except Exception as e:
@@ -738,17 +477,6 @@ class FlowApp(App):
         # Reset for next request
         self._session_events = []
         self._last_assistant_text = ""
-
-    def _bridge_response_timeout_fired(self) -> None:
-        """Bridge response timeout — no new output for 2s, trigger summary.
-
-        Bridge mode doesn't send RESULT for simple text responses (only
-        TEXT_DELTA).  This timeout detects when Claude has finished
-        responding and triggers the post-completion summary.
-        """
-        self._bridge_response_handle = None
-        if self._session_events or self._last_assistant_text:
-            asyncio.ensure_future(self._show_session_summary())
 
     # -- SDK permission callback (C2) -----------------------------------------
 
@@ -872,7 +600,7 @@ class FlowApp(App):
         state = self._sm.state
         _dbg.debug("InputBar submitted: text=%r state=%s", event.text[:50], state)
 
-        if state in (FlowState.IDLE, FlowState.OBSERVING):
+        if state == FlowState.IDLE:
             try:
                 self._sm.on_keyboard_focus()
                 self._sm.on_keyboard_submit()
@@ -934,12 +662,7 @@ class FlowApp(App):
     # -- Shutdown --------------------------------------------------------------
 
     async def _cleanup_session(self) -> None:
-        """Release all session resources (safe to call multiple times).
-
-        Note: Does NOT clear self._bridge (the bridge config/target),
-        only self._bridge_client (the active connection). The bridge
-        config is needed for reconnection in _start_session.
-        """
+        """Release all session resources (safe to call multiple times)."""
         # Reset session event buffers
         self._session_events = []
         self._last_assistant_text = ""
@@ -951,10 +674,6 @@ class FlowApp(App):
         if self._bargein_handle is not None:
             self._bargein_handle.cancel()
             self._bargein_handle = None
-        # Cancel pending bridge response timeout
-        if self._bridge_response_handle is not None:
-            self._bridge_response_handle.cancel()
-            self._bridge_response_handle = None
         # Cancel pending speech debounce timer
         if self._speech_debounce_handle is not None:
             self._speech_debounce_handle.cancel()
@@ -971,12 +690,6 @@ class FlowApp(App):
         if self._speaker:
             self._speaker.stop()
             self._speaker = None
-        if self._bridge_client:
-            try:
-                await self._bridge_client.disconnect()
-            except Exception:
-                pass
-            self._bridge_client = None
         if self._claude:
             try:
                 await self._claude.disconnect()

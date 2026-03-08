@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "command": "bash -c 'FILE=\"$CLAUDE_FILE\"; if [[ \"$FILE\" == *.py ]] && [[ \"$FILE\" != tests/* ]]; then TEST=\"tests/test_$(basename \"$FILE\")\"; if [ -f \"$TEST\" ]; then uv run pytest \"$TEST\" -x -q 2>&1 | tail -5; fi; fi'"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "command": "bash -c 'if [[ \"$CLAUDE_FILE\" == *.env ]] || [[ \"$CLAUDE_FILE\" == */.env ]]; then echo \"BLOCKED: Do not edit .env files directly. Use .env.example as reference.\"; exit 1; fi'"
+      }
+    ]
+  }
+}
