@@ -7,6 +7,7 @@ entire session's collected events.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from openai import AsyncOpenAI
@@ -75,3 +76,40 @@ async def generate_summary(
     except Exception:
         logger.warning("Session summary API call failed, using fallback", exc_info=True)
         return fallback or "Done."
+
+
+_RESPONSE_PROMPT = (
+    "You are summarizing a Claude Code response for text-to-speech. "
+    "Summarize what was done and the outcome in 1-2 conversational sentences. "
+    "Be concise and natural — this will be spoken aloud. "
+    "Do not include code, file paths, or markdown formatting."
+)
+
+
+async def generate_response_summary(
+    text: str, fallback: str | None = None,
+) -> str:
+    """Summarize a single Claude response for TTS (Tier 2)."""
+    fallback = fallback or "Done."
+    if not text or not text.strip():
+        return fallback
+
+    try:
+        client = _get_client()
+        truncated = text[:_MAX_INPUT_CHARS]
+        resp = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=_MODEL,
+                messages=[
+                    {"role": "system", "content": _RESPONSE_PROMPT},
+                    {"role": "user", "content": truncated},
+                ],
+                max_tokens=150,
+            ),
+            timeout=_TIMEOUT,
+        )
+        summary = resp.choices[0].message.content
+        return summary.strip() if summary else fallback
+    except Exception as e:
+        logger.warning("Response summary failed: %s", e)
+        return fallback
