@@ -61,6 +61,13 @@ class StateMachine:
         """Current state of the conversation."""
         return self._state
 
+    def reset(self) -> None:
+        """Reset to IDLE (used when restarting a session)."""
+        old = self._state
+        self._state = FlowState.IDLE
+        if old != FlowState.IDLE and self._on_transition is not None:
+            self._on_transition(old, FlowState.IDLE)
+
     @property
     def is_mic_active(self) -> bool:
         """Whether the microphone should be active in the current state."""

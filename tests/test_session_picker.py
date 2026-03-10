@@ -16,15 +16,15 @@ MOCK_SESSIONS = [
 
 class TestSessionPickerCreation:
     def test_creates_with_sessions(self):
-        picker = SessionPicker(sessions=MOCK_SESSIONS)
+        picker = SessionPicker(sessions=MOCK_SESSIONS, bridges=[])
         assert len(picker.sessions) == 3
 
     def test_creates_with_empty_sessions(self):
-        picker = SessionPicker(sessions=[])
+        picker = SessionPicker(sessions=[], bridges=[])
         assert picker.sessions == []
 
     def test_stores_sessions(self):
-        picker = SessionPicker(sessions=MOCK_SESSIONS)
+        picker = SessionPicker(sessions=MOCK_SESSIONS, bridges=[])
         assert picker.sessions[0]["id"] == "abc12345-full-id"
         assert picker.sessions[0]["summary"] == "Fix the login bug"
 
@@ -36,7 +36,7 @@ class TestSessionPickerRendering:
             def compose(self) -> ComposeResult:
                 yield Static("test")
             def on_mount(self) -> None:
-                self.push_screen(SessionPicker(sessions=MOCK_SESSIONS))
+                self.push_screen(SessionPicker(sessions=MOCK_SESSIONS, bridges=[]))
 
         async with _TestApp().run_test() as pilot:
             await pilot.pause()
@@ -50,7 +50,7 @@ class TestSessionPickerRendering:
             def compose(self) -> ComposeResult:
                 yield Static("test")
             def on_mount(self) -> None:
-                self.push_screen(SessionPicker(sessions=MOCK_SESSIONS))
+                self.push_screen(SessionPicker(sessions=MOCK_SESSIONS, bridges=[]))
 
         async with _TestApp().run_test() as pilot:
             await pilot.pause()
@@ -64,7 +64,7 @@ class TestSessionPickerRendering:
             def compose(self) -> ComposeResult:
                 yield Static("test")
             def on_mount(self) -> None:
-                self.push_screen(SessionPicker(sessions=[]))
+                self.push_screen(SessionPicker(sessions=[], bridges=[]))
 
         async with _TestApp().run_test() as pilot:
             await pilot.pause()
@@ -78,7 +78,7 @@ class TestSessionPickerRendering:
             def compose(self) -> ComposeResult:
                 yield Static("test")
             def on_mount(self) -> None:
-                self.push_screen(SessionPicker(sessions=MOCK_SESSIONS))
+                self.push_screen(SessionPicker(sessions=MOCK_SESSIONS, bridges=[]))
 
         async with _TestApp().run_test() as pilot:
             await pilot.pause()
@@ -92,7 +92,7 @@ class TestSessionPickerRendering:
             def compose(self) -> ComposeResult:
                 yield Static("test")
             def on_mount(self) -> None:
-                self.push_screen(SessionPicker(sessions=[]))
+                self.push_screen(SessionPicker(sessions=[], bridges=[]))
 
         async with _TestApp().run_test() as pilot:
             await pilot.pause()

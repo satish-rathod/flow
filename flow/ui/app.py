@@ -17,6 +17,7 @@ from textual import work
 from textual.widgets import Footer, Header
 
 from flow.audio import MicCapture, Speaker
+from flow.bridge_client import BridgeClient
 from flow.claude_client import FlowClaudeClient, FlowMessage, FlowMessageType
 from flow.config import Config
 from flow.providers.sarvam import SarvamSTTProvider, SarvamTTSProvider
@@ -69,7 +70,7 @@ class FlowApp(App):
 
     BINDINGS = [
         Binding("q", "quit", "Quit"),
-        Binding("m", "toggle_mute", "Mute"),
+        Binding("m", "toggle_mute", "Mute", priority=True),
         Binding("s", "show_sessions", "Sessions"),
         Binding("e", "expand_response", "Expand"),
     ]
@@ -80,6 +81,7 @@ class FlowApp(App):
         resume_session: str | None = None,
         continue_session: bool = False,
         show_session_picker: bool = False,
+        bridge_socket: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -87,6 +89,7 @@ class FlowApp(App):
         self._resume_session = resume_session
         self._continue_session = continue_session
         self._show_session_picker = show_session_picker
+        self._bridge_socket = bridge_socket
 
         # Core components (initialized in _start_session)
         self._sm = StateMachine(on_transition=self._on_state_transition)
@@ -95,6 +98,13 @@ class FlowApp(App):
         self._speaker: Speaker | None = None
         self._stt: SarvamSTTProvider | None = None
         self._tts: SarvamTTSProvider | None = None
+
+        # Bridge mode
+        self._bridge_client: BridgeClient | None = None
+        self._bridge_response_buffer: str = ""
+        self._bridge_response_handle: asyncio.TimerHandle | None = None
+        self._BRIDGE_RESPONSE_SECS: float = 2.0
+        self._bridge_awaiting_response: bool = False
 
         # Response accumulator
         self._response_buffer: str = ""
@@ -152,8 +162,10 @@ class FlowApp(App):
 
     def _on_session_selected(self, result: tuple) -> None:
         """Handle session picker result."""
-        session_id, continue_flag, _bridge_info = result
-        if session_id:
+        session_id, continue_flag, bridge_socket = result
+        if bridge_socket:
+            self._bridge_socket = bridge_socket
+        elif session_id:
             self._resume_session = session_id
         elif continue_flag:
             self._continue_session = True
@@ -214,22 +226,37 @@ class FlowApp(App):
             _dbg.debug("Hook server start failed: %s", e)
             self._hook_server = None
 
-        # Claude SDK client
-        _dbg.debug("SDK mode: creating Claude client")
-        try:
-            self._claude = FlowClaudeClient(
-                resume_session=self._resume_session,
-                continue_session=self._continue_session,
-                model=config.claude_model,
-                permission_mode=config.claude_permission_mode,
-                can_use_tool=self._handle_tool_permission,
-            )
-            await self._claude.connect()
-            _dbg.debug("Claude client connected OK")
-        except Exception as e:
-            logger.warning("Claude client connection failed")
-            _dbg.debug("Claude connect failed: %s", e)
-            self._claude = None
+        # Claude connection — bridge mode or SDK mode
+        if self._bridge_socket:
+            _dbg.debug("Bridge mode: connecting to %s", self._bridge_socket)
+            try:
+                self._bridge_client = BridgeClient(
+                    socket_path=self._bridge_socket,
+                    on_output=self._on_bridge_output,
+                    on_exit=self._on_bridge_exit,
+                )
+                await self._bridge_client.connect()
+                _dbg.debug("Bridge client connected OK")
+            except Exception as e:
+                logger.warning("Bridge connection failed")
+                _dbg.debug("Bridge connect failed: %s", e)
+                self._bridge_client = None
+        else:
+            _dbg.debug("SDK mode: creating Claude client")
+            try:
+                self._claude = FlowClaudeClient(
+                    resume_session=self._resume_session,
+                    continue_session=self._continue_session,
+                    model=config.claude_model,
+                    permission_mode=config.claude_permission_mode,
+                    can_use_tool=self._handle_tool_permission,
+                )
+                await self._claude.connect()
+                _dbg.debug("Claude client connected OK")
+            except Exception as e:
+                logger.warning("Claude client connection failed")
+                _dbg.debug("Claude connect failed: %s", e)
+                self._claude = None
 
         # Start background workers (only if subsystems are available)
         if self._stt:
@@ -384,14 +411,39 @@ class FlowApp(App):
         """Send accumulated transcript to Claude."""
         text = self._transcript_buffer.strip()
         self._transcript_buffer = ""
-        if text and self._claude:
+        has_client = self._claude or (self._bridge_client and self._bridge_client.connected)
+        _dbg.debug("_flush_transcript: text=%r has_client=%s bridge=%s sdk=%s",
+                    text[:50] if text else "", has_client,
+                    bool(self._bridge_client and self._bridge_client.connected),
+                    bool(self._claude))
+        if text and has_client:
             self.query_one("#transcript-bar", TranscriptBar).clear_transcript()
             self.query_one("#voice-indicator", VoiceIndicator).set_state("processing")
             self._send_task = asyncio.create_task(self._send_to_claude(text))
 
     async def _send_to_claude(self, text: str) -> None:
         """Send text to Claude and transition state."""
-        if self._claude:
+        _dbg.debug("_send_to_claude: text=%r bridge=%s sdk=%s state=%s",
+                    text[:50], bool(self._bridge_client and self._bridge_client.connected),
+                    bool(self._claude), self._sm.state)
+        if self._bridge_client and self._bridge_client.connected:
+            # Bridge mode — inject text into Claude Code's PTY
+            try:
+                await self._bridge_client.send_input(text)
+                self._bridge_awaiting_response = True
+                self._bridge_response_buffer = ""
+            except Exception as e:
+                _dbg.exception("Bridge send FAILED: %s", e)
+                return
+            self.query_one("#response-panel", ResponsePanel).add_response(
+                "Working...", full_text=f"Sent: {text}",
+            )
+            try:
+                self._sm.on_sent_to_claude()
+            except ValueError as e:
+                _dbg.debug("sent_to_claude REJECTED: %s (state=%s)", e, self._sm.state)
+        elif self._claude:
+            # SDK mode
             try:
                 await self._claude.send(text)
             except Exception as e:
@@ -404,6 +456,11 @@ class FlowApp(App):
                 self._sm.on_sent_to_claude()
             except ValueError as e:
                 _dbg.debug("sent_to_claude REJECTED: %s (state=%s)", e, self._sm.state)
+        else:
+            _dbg.debug("No client available — cannot send (state=%s)", self._sm.state)
+            self.query_one("#response-panel", ResponsePanel).add_response(
+                "Not connected", full_text="No Claude client or bridge connected.",
+            )
 
     # -- Claude message handling -----------------------------------------------
 
@@ -582,16 +639,78 @@ class FlowApp(App):
                 self.call_later(self._speak_tool_action, f"Reading {filename}")
             elif tool == "Bash":
                 self.call_later(self._speak_tool_action, "Running command")
+
+            # In bridge mode, hooks are the signal for permission state.
+            # Pause response accumulation during tool use.
+            if self._bridge_client and self._bridge_awaiting_response:
+                if self._bridge_response_handle:
+                    self._bridge_response_handle.cancel()
+                    self._bridge_response_handle = None
+
         elif event.event == "post_tool_use":
             tool = event.tool
             filename = _os.path.basename(event.file) if event.file else None
             if tool in ("Edit", "Write") and filename:
                 self._session_events.append(f"Edited {filename}")
 
+            # In bridge mode, restart the response timer after tool completes
+            if self._bridge_client and self._bridge_awaiting_response:
+                loop = asyncio.get_event_loop()
+                self._bridge_response_handle = loop.call_later(
+                    self._BRIDGE_RESPONSE_SECS,
+                    lambda: asyncio.create_task(self._bridge_response_complete()),
+                )
+
     def _speak_tool_action(self, text: str) -> None:
         """Speak a short tool action (Tier 1 instant feedback)."""
         if self._sm.state in (FlowState.PROCESSING, FlowState.IDLE):
             asyncio.create_task(self._speak_without_state_change(text))
+
+    # -- Bridge output handling ------------------------------------------------
+
+    def _on_bridge_output(self, raw: str) -> None:
+        """Handle raw PTY output from bridge (called from BridgeClient reader)."""
+        _dbg.debug("_on_bridge_output: len=%d awaiting=%s", len(raw), self._bridge_awaiting_response)
+        if not self._bridge_awaiting_response:
+            return
+        clean = BridgeClient.strip_ansi(raw)
+        if not clean.strip():
+            return
+        self._bridge_response_buffer += clean
+
+        # Show processing indicator
+        self.call_later(
+            lambda: self.query_one("#voice-indicator", VoiceIndicator).set_state("working")
+        )
+
+        # Reset completion timer — fires when output is quiet for N seconds
+        if self._bridge_response_handle:
+            self._bridge_response_handle.cancel()
+        loop = asyncio.get_event_loop()
+        self._bridge_response_handle = loop.call_later(
+            self._BRIDGE_RESPONSE_SECS,
+            lambda: asyncio.create_task(self._bridge_response_complete()),
+        )
+
+    async def _bridge_response_complete(self) -> None:
+        """Called when bridge output has been quiet — response is done."""
+        self._bridge_response_handle = None
+        self._bridge_awaiting_response = False
+        text = self._bridge_response_buffer.strip()
+        self._bridge_response_buffer = ""
+        if not text:
+            return
+
+        self._last_assistant_text = text
+        self._session_events.append(text[:2000])
+        await self._show_session_summary()
+
+    def _on_bridge_exit(self, code: int) -> None:
+        """Handle Claude Code process exit from bridge."""
+        _dbg.debug("Bridge exit: code=%d", code)
+        self.call_later(
+            lambda: self.query_one("#status-bar", FlowStatusBar).update_state("DISCONNECTED")
+        )
 
     # -- Keyboard input --------------------------------------------------------
 
@@ -610,7 +729,16 @@ class FlowApp(App):
             await self._send_to_claude(event.text)
 
         elif state == FlowState.PERMISSION:
-            # Interpret typed text as yes/no and resolve the permission future
+            # In bridge mode, send y/n directly to Claude Code's PTY
+            if self._bridge_client and self._bridge_client.connected:
+                text_lower = event.text.lower().strip()
+                if text_lower in ("y", "yes", "allow"):
+                    asyncio.create_task(self._bridge_client.send_key("y"))
+                elif text_lower in ("n", "no", "deny"):
+                    asyncio.create_task(self._bridge_client.send_key("n"))
+                return
+
+            # SDK mode: resolve the permission future
             text_lower = event.text.lower().strip()
             if text_lower in ("y", "yes", "allow"):
                 if self._permission_future and not self._permission_future.done():
@@ -632,7 +760,10 @@ class FlowApp(App):
             else:
                 self._mic.resume()
         indicator = self.query_one("#voice-indicator", VoiceIndicator)
-        indicator.set_state("idle")
+        indicator.set_state("muted" if self._muted else "idle")
+        self.query_one("#status-bar", FlowStatusBar).update_state(
+            "MUTED" if self._muted else self._sm.state.value.upper()
+        )
 
     def action_show_sessions(self) -> None:
         """Show session picker modal."""
@@ -663,9 +794,13 @@ class FlowApp(App):
 
     async def _cleanup_session(self) -> None:
         """Release all session resources (safe to call multiple times)."""
+        # Reset state machine to IDLE so new session starts clean
+        self._sm.reset()
         # Reset session event buffers
         self._session_events = []
         self._last_assistant_text = ""
+        self._bridge_awaiting_response = False
+        self._bridge_response_buffer = ""
         # Stop hook server
         if self._hook_server:
             await self._hook_server.stop()
@@ -678,6 +813,10 @@ class FlowApp(App):
         if self._speech_debounce_handle is not None:
             self._speech_debounce_handle.cancel()
             self._speech_debounce_handle = None
+        # Cancel pending bridge response timer
+        if self._bridge_response_handle is not None:
+            self._bridge_response_handle.cancel()
+            self._bridge_response_handle = None
         if self._stt:
             self._stt.stop()
             self._stt = None
@@ -690,6 +829,9 @@ class FlowApp(App):
         if self._speaker:
             self._speaker.stop()
             self._speaker = None
+        if self._bridge_client:
+            await self._bridge_client.disconnect()
+            self._bridge_client = None
         if self._claude:
             try:
                 await self._claude.disconnect()

@@ -10,6 +10,8 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static
 
+from flow.discovery import RunningBridge, discover_bridges
+
 
 
 def find_sessions() -> list[dict]:
@@ -117,16 +119,31 @@ class SessionPicker(ModalScreen[tuple]):
     def __init__(
         self,
         sessions: list[dict] | None = None,
+        bridges: list[RunningBridge] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.sessions = sessions if sessions is not None else find_sessions()
+        self.bridges = bridges if bridges is not None else discover_bridges()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="session-dialog"):
             yield Label("Select a Session", id="session-title")
+
+            # Running bridges section
+            if self.bridges:
+                yield Static("RUNNING BRIDGES", classes="section-label")
+                for i, bridge in enumerate(self.bridges):
+                    cwd = os.path.basename(bridge.cwd) or bridge.cwd
+                    yield Button(
+                        f"Bridge: {cwd} (pid {bridge.pid})",
+                        variant="warning",
+                        id=f"bridge-{i}",
+                        classes="session-btn",
+                    )
+
             yield Button(
-                "New Session",
+                "New Session (SDK)",
                 variant="success",
                 id="new-session-btn",
             )
@@ -159,6 +176,10 @@ class SessionPicker(ModalScreen[tuple]):
             self.dismiss((None, False, None))
         elif btn_id == "continue-btn":
             self.dismiss((None, True, None))
+        elif btn_id.startswith("bridge-"):
+            idx = int(btn_id.split("-")[1])
+            if 0 <= idx < len(self.bridges):
+                self.dismiss((None, False, self.bridges[idx].socket))
         elif btn_id.startswith("session-"):
             idx = int(btn_id.split("-")[1])
             if 0 <= idx < len(self.sessions):
